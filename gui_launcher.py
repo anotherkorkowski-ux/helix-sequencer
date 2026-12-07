@@ -94,6 +94,7 @@ class HelixGui(tk.Tk):
         self.generate_mp4_var = tk.BooleanVar(value=True)
         self.preview_seconds_var = tk.IntVar(value=30)
         self.quick_clip_var = tk.BooleanVar(value=False)
+        self.subtitles_var = tk.BooleanVar(value=True)
 
         self.birdsong_var = tk.BooleanVar(value=True)
         self.birdsong_auto_var = tk.BooleanVar(value=True)
@@ -336,6 +337,8 @@ class HelixGui(tk.Tk):
 
         actions = ttk.Frame(frame)
         actions.pack(fill=tk.X, **pad)
+        ttk.Checkbutton(actions, text="Subtitles on", variable=self.subtitles_var).pack(
+            side=tk.LEFT, padx=8, pady=6)
         self.run_button = ttk.Button(actions, text="Run Sequence Build", command=self._run_sequence)
         self.run_button.pack(side=tk.LEFT, padx=8, pady=6)
         self.review_button = ttk.Button(actions, text="Review variants…", command=self._review_variants, state=tk.DISABLED)
@@ -698,6 +701,8 @@ class HelixGui(tk.Tk):
             "--helix-review-previews",
         ]
 
+        if getattr(self, "subtitles_var", None) is not None and not self.subtitles_var.get():
+            cmd.append("--no-subtitles")
         if getattr(self, "quick_clip_var", None) is not None and self.quick_clip_var.get():
             cmd.append("--helix-quick-clip")
         if not lor_mode and self.model_routing_var.get().strip():

@@ -131,3 +131,13 @@ def test_native_aac_delay_is_measured_from_actual_pcm(tmp_path):
     sf.write(decoded,np.vstack([np.zeros((2048,2)),signal,np.zeros((rate//2,2))]),rate,subtype='PCM_16')
     delay,sr,correlation=measure_delay(source,decoded,3)
     assert delay==2048 and sr==rate and correlation>.999
+
+
+def test_android_subtitles_enabled_by_default_and_srt_forwarded(tmp_path):
+    job = tmp_path/'job'
+    (job/'input').mkdir(parents=True)
+    (job/'input/lyrics.srt').touch()
+    assert '--no-subtitles' not in build_args({}, job, tmp_path)
+    assert '--subtitles-file' in build_args({}, job, tmp_path)
+    args = build_args({'subtitles': False}, job, tmp_path)
+    assert '--no-subtitles' in args and '--subtitles-file' not in args

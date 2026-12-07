@@ -51,10 +51,11 @@ public class EngineService extends Service {
         try{
             JSONObject request=new JSONObject(raw);File engine=unpack();File input=new File(job,"input");input.mkdirs();
             JSONObject uris=request.getJSONObject("inputs");
-            String[][] destinations={{"audio","original-audio"},{"layout","xlights_rgbeffects.xml"},{"template","template.xsq"},{"lor","source.lms"},{"networks","xlights_networks.xml"},{"routing","routing.json"}};
+            String[][] destinations={{"audio","original-audio"},{"layout","xlights_rgbeffects.xml"},{"template","template.xsq"},{"lor","source.lms"},{"networks","xlights_networks.xml"},{"routing","routing.json"},{"subtitles","lyrics.srt"}};
             boolean lor="lor".equals(request.optString("mode"));
             for(String[] pair:destinations){
-                if(!uris.has(pair[0])||lor&& !pair[0].equals("audio")&&!pair[0].equals("lor")||!lor&&pair[0].equals("lor"))continue;
+                if(pair[0].equals("subtitles")&&!request.optBoolean("subtitles",true))continue;
+                if(!uris.has(pair[0])||lor&& !pair[0].equals("audio")&&!pair[0].equals("lor")&&!pair[0].equals("subtitles")||!lor&&pair[0].equals("lor"))continue;
                 try(InputStream in=getContentResolver().openInputStream(Uri.parse(uris.getString(pair[0])));OutputStream out=new FileOutputStream(new File(input,pair[1]))){
                     if(in==null)throw new IOException("Cannot read "+pair[0]);copy(in,out);
                 }

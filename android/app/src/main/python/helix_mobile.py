@@ -110,6 +110,10 @@ def build_args(request, job, engine):
     if mode == 'xlights' and not request.get('ac_compatible', False) and request.get('effects_orchestrator') is True:
         args.remove('--no-effects-orchestrator')
         args.append('--no-orchestrator-template-promotion')
+    if not request.get('subtitles', True):
+        args.append('--no-subtitles')
+    elif (job/'input/lyrics.srt').is_file():
+        args.extend(['--subtitles-file', str(job/'input/lyrics.srt')])
     args.append('--polish' if request.get('polish', True) else '--no-polish')
     if request.get('quick_clip', False):
         args.append('--helix-quick-clip')
@@ -313,6 +317,7 @@ def run(engine_path, job_path, request_json, callback):
     manifest = {'schema': 'helix.android.run.v2', 'processing': 'on-device',
         'mode': request.get('mode', 'xlights'), 'stages': stages,
         'band_enabled': bool(request.get('band_enabled', True)),
+        'subtitles': bool(request.get('subtitles', True)),
         'sequences': [], 'lms': [], 'previews': [],
         'limitations': [
             ('Imported desktop vocal bundle; this phone did not run Demucs or RoFormer; singer identity unverified'

@@ -178,6 +178,8 @@ class RuntimeTuning:
     use_moises: bool = False
     moises_api_key: str | None = None
     sync_lyrics_heads: bool = False
+    subtitles: bool = True
+    subtitles_file: Path | None = None
     template_guidance: bool = True
     layout_file: Path | None = None
     spatial_awareness: float = 0.0
@@ -5672,34 +5674,17 @@ def place_pixel_reactive_score(
         fallback = reactive_effect_for_category(category, cue_name, part_label, effect_index)
         if pool is None or pool.category != "matrix":
             return fallback
-        lyric_active = False
-        if lyric_events and cue_name in {"vocal", "phrase"}:
-            def lyric_start(event: ai.LyricEvent) -> int:
-                try:
-                    return int(getattr(event, "start_ms", 0))
-                except Exception:
-                    return 0
-
-            def lyric_end(event: ai.LyricEvent) -> int:
-                start_ms = lyric_start(event)
-                try:
-                    return max(start_ms + 1, int(getattr(event, "end_ms", start_ms + 1)))
-                except Exception:
-                    return start_ms + 1
-
-            lyric_active = any(
-                max(lyric_start(event) - 120, 0) <= int(time_ms) <= (lyric_end(event) + 120)
-                for event in lyric_events
-            )
-        return matrix_planner.recommend_sequence_effect(
+        selected = matrix_planner.recommend_sequence_effect(
             matrix_plan if isinstance(matrix_plan, dict) else None,
             cue=cue_name,
             part_label=part_label,
             target_ms=time_ms,
             index=effect_index,
             fallback=fallback,
-            lyric_active=lyric_active,
         )
+        # The default choreography is abstract. Only the explicit subtitle
+        # export can send detected words to a named, eligible matrix.
+        return "Wave" if selected.strip().lower() == "text" else selected
 
     for part_idx, part in enumerate(parts):
         prev_part = parts[part_idx - 1] if part_idx > 0 else None
@@ -10295,7 +10280,7 @@ def build_all_models_all_effects_sequence(
     palette_pool = [tpl.palette for tpl in template_library.values() if tpl.palette]
     if not palette_pool and xsq.on_tpl.palette:
         palette_pool = [xsq.on_tpl.palette]
-    effect_names = xfb.catalog_effect_names(catalog)
+    effect_names = [name for name in xfb.catalog_effect_names(catalog) if name.strip().lower() != "text"]
     if tuning.ac_lights_only:
         ac_only = {"on", "ramp", "strobe", "twinkle", "shimmer"}
         effect_names = [name for name in effect_names if name.strip().lower() in ac_only]
@@ -10400,6 +10385,11 @@ def build_all_models_all_effects_sequence(
         if not row_check["passed"]:
             raise RuntimeError("XSQ is missing editable model rows: " + ", ".join(row_check["missing_rows"]))
         log(f"Editable model rows validated: {row_check['actual_mapped_rows']}/{row_check['expected_rows']}")
+    from core import subtitle_export
+    lyric_track = subtitle_export.read_track(xsq.root) if tuning.subtitles else []
+    if lyric_track:
+        subtitle_export.write(xsq.root, lyric_track, active_layout_file, allow_display=not tuning.ac_lights_only)
+        subtitle_export.write_srt(out_path.with_suffix(".lyrics.srt"), lyric_track)
     from xlights.xml_io import materialize_native_effect_tables
     materialize_native_effect_tables(xsq.root)
     xsq.tree.write(out_path, encoding="utf-8", xml_declaration=True)
@@ -10838,7 +10828,12 @@ def run_variant(
     neural_stems = stem_analysis.source in {"demucs", "moises"}
     if neural_stems and vocal_stem is None:
         raise ai.NeuralStemRequired("Whisper requires the Demucs vocal stem.")
-    if neural_stems and vocal_stem is not None:
+    from core import subtitle_export
+    want_lyrics = tuning.subtitles or tuning.sync_lyrics_heads
+    if want_lyrics and tuning.subtitles_file is not None:
+        lyric_events = subtitle_export.load_srt(tuning.subtitles_file)
+        log(f"Imported subtitle cues: {len(lyric_events)}")
+    elif want_lyrics and neural_stems and vocal_stem is not None:
         lyric_events = ai.extract_lyrics_events(
             audio_path=vocal_stem,
             use_moises=False,
@@ -10850,7 +10845,8 @@ def run_variant(
         )
         log(f"Lyric transcript label: CANDIDATE events={len(lyric_events)}")
     else:
-        log("Lyrics: skipped. This run is not using a Demucs vocal stem, so Whisper is not claimed.")
+        log("Lyrics off." if not want_lyrics else
+            "Lyrics unavailable without the desktop recognizer or a timed SRT file. No lyrics were fabricated.")
     if lyric_events or tuning.sync_lyrics_heads or bool(matrix_intelligence_payload.get("matrix_available", False)):
         if lyric_events:
             log(f"Lyric events detected: {len(lyric_events)}")
@@ -11172,6 +11168,9 @@ def run_variant(
                 fallback=eff if eff else "On",
             )
             fallback_tpl = xsq.ramp_tpl if runtime_effect.strip().lower() == "ramp" else xsq.on_tpl
+            if runtime_effect.strip().lower() == "text":
+                # Never inherit a text template for auto-orchestrated effects.
+                runtime_effect, tpl = "Wave", None
             template_to_use = resolve_effect_template(
                 effect_name=runtime_effect,
                 explicit_tpl=tpl,
@@ -12128,15 +12127,10 @@ def run_variant(
             if not structured_mode and part in dramatic_parts and flash_guard < 0.55 and rng.random() < (global_flash_prob * 0.25):
                 add_model(layout.all_white, t_ms, t_ms + dur, "white_vocal", cd_key="white", cd_ms=100, stem="vocals")
 
-    lyric_track: list[tuple[str, int, int]] = []
+    lyric_track = subtitle_export.spans(lyric_events, song_length_ms) if tuning.subtitles else []
     if tuning.sync_lyrics_heads and lyric_events:
         lyric_targets_pool = next((pool for pool in pools if pool.category == "talking_heads" and pool.models), None)
-        lyric_text_pool = next((pool for pool in pools if pool.category == "matrix" and pool.models), None)
         snowman_face_routing = snowman_band_payload.get("face_routing", {}) or {}
-        lyric_text_targets = list(snowman_face_routing.get("lyric_surfaces", []) or [])
-        if not lyric_text_targets:
-            lyric_text_targets = lyric_text_pool.models if lyric_text_pool else []
-        text_template_source = template_library.get("text")
         lyric_targets = list(snowman_face_routing.get("lead_cycle", []) or [])
         if not lyric_targets:
             lyric_targets = lyric_targets_pool.models if lyric_targets_pool else discover_talking_heads(names)
@@ -12156,20 +12150,7 @@ def run_variant(
                     hit_st = st + hit * mouth_step
                     hit_en = min(en, hit_st + max(45, int(mouth_step * 0.72)))
                     add_model(target, hit_st, hit_en, "lyric_mouth_sync", stem="vocals")
-                if lyric_text_targets and (idx % 2) == 0:
-                    text_target = lyric_text_targets[idx % len(lyric_text_targets)]
-                    text_tpl = text_template_with_phrase(base_template=text_template_source, phrase=text)
-                    add_model(
-                        text_target,
-                        st,
-                        min(en + 140, st + max(150, base.scaled_dur(280))),
-                        "lyric_text_pixel",
-                        eff="Text",
-                        tpl=text_tpl,
-                        stem="vocals",
-                    )
-                lyric_track.append((text[:36], st, en))
-            log(f"Lyric prop sync events placed: {len(lyric_track)}")
+            log("Lyric face sync placed using the existing head routing.")
         else:
             log("Lyric sync requested but no head/lyric props were discovered.")
 
@@ -12562,8 +12543,6 @@ def run_variant(
         base.write_timing_track(xsq.root, f"AUTO Birdsong {style.version}", birdsong_track[:2000], active=False)
     if spatial_track:
         base.write_timing_track(xsq.root, f"AUTO Spatial Chase {style.version}", spatial_track, active=False)
-    if lyric_track:
-        base.write_timing_track(xsq.root, f"AUTO Lyrics {style.version}", lyric_track, active=False)
     if drop_track:
         base.write_timing_track(xsq.root, f"AUTO Drops {style.version}", drop_track, active=False)
 
@@ -12760,6 +12739,7 @@ def run_variant(
         "lyrics": {
             "count": len(lyric_events),
             "synced_track_events": len(lyric_track),
+            "subtitles_enabled": bool(tuning.subtitles),
             "interpreter": lyric_interpreter_payload,
         },
         "birdsong": {
@@ -12949,6 +12929,13 @@ def run_variant(
         if not row_check["passed"]:
             raise RuntimeError("XSQ is missing editable model rows: " + ", ".join(row_check["missing_rows"]))
         log(f"Editable model rows validated: {row_check['actual_mapped_rows']}/{row_check['expected_rows']}")
+    subtitle_export.clear_generated(xsq.root)
+    subtitle_export.write(
+        xsq.root, lyric_track, active_layout_file, enabled=tuning.subtitles,
+        allow_display=False)
+    if lyric_track:
+        subtitle_export.write_srt(out_path.with_suffix(".lyrics.srt"), lyric_track)
+        log(f"Lyrics: {len(lyric_track)} timed cues")
     from xlights.xml_io import materialize_native_effect_tables
     materialize_native_effect_tables(xsq.root)
     xsq.tree.write(out_path, encoding="utf-8", xml_declaration=True)
@@ -12984,6 +12971,10 @@ def run_variant(
             log(f"Vivid style: ac={vivid['ac_models']} rgb={vivid['rgb_models']} added={vivid['added']} bed_kept={vivid['bed_kept']}")
     except Exception as exc:
         log(f"Vivid style skipped: {exc!r}")
+
+    if lyric_track and not tuning.ac_lights_only:
+        subtitle_targets = subtitle_export.finalize_file(out_path, active_layout_file)
+        log(f"Named subtitle matrix displays: {subtitle_targets}")
 
     if GENERATE_SHOWCASE:
         showcase_path = out_path.with_name(f"{out_path.stem}.showcase.xsq")
@@ -13057,6 +13048,9 @@ def parse_args(style: VariantStyle, argv: list[str] | None = None) -> argparse.N
     parser.add_argument("--use-moises", action="store_true", help="Use Moises stem separation when possible")
     parser.add_argument("--moises-api-key", dest="moises_api_key", help="Moises API key")
     parser.add_argument("--sync-lyrics-heads", action="store_true", help="Sync lyric timing to head/face props")
+    parser.add_argument("--no-subtitles", dest="subtitles", action="store_false", default=True,
+                        help="Disable lyric timing and named subtitle matrix output")
+    parser.add_argument("--subtitles-file", help="Optional local SRT with time-aligned lyrics")
     parser.add_argument("--template-guidance", dest="template_guidance", action="store_true", help="Analyze the selected template to guide effect-family choices")
     parser.add_argument("--no-template-guidance", dest="template_guidance", action="store_false", help="Disable template-guided effect analysis")
     parser.add_argument("--spatial-awareness", type=float, dest="spatial_awareness", help="0.0-1.0 spatial chase intensity")
@@ -13253,6 +13247,8 @@ def main_for(version: str, argv: list[str] | None = None) -> None:
         use_moises=bool(args.use_moises),
         moises_api_key=(moises_key if moises_key else None),
         sync_lyrics_heads=bool(args.sync_lyrics_heads),
+        subtitles=bool(args.subtitles),
+        subtitles_file=resolve_path(folder, args.subtitles_file) if args.subtitles_file else None,
         template_guidance=bool(args.template_guidance),
         layout_file=layout_file,
         spatial_awareness=base.clamp(float(args.spatial_awareness if args.spatial_awareness is not None else 0.0), 0.0, 1.0),

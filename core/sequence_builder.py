@@ -44,6 +44,7 @@ ORCHESTRATOR_ONLY_FLAGS = {
 _ARTIFACT_KIND_BY_SUFFIX = {
     ".xsq": "xsq",
     ".fseq": "fseq",
+    ".lyrics.srt": "lyric_subtitles",
     ".report.json": "report",
     ".sequence_notes.txt": "sequence_notes",
     ".chronoflow.json": "chronoflow_json",
@@ -927,7 +928,12 @@ def run_profile(profile_id: str | None, engine_args: list[str] | None = None) ->
                 _audit_new_showcase_sequences(artifact_roots,artifact_snapshot,ctx,neon=neon,strict=strict_showcase)
             from core.output_provenance import stamp_xml, write_manifest
             generated = _generated_sequence_paths(artifact_roots, artifact_snapshot, engine_args)
+            subtitle_layout = next((Path(engine_args[i+1]) for i, a in enumerate(engine_args[:-1]) if a == "--layout-file"), None)
             for sequence in generated:
+                if not lor_compatible and not ac_only and "--no-subtitles" not in engine_args:
+                    if sequence.with_suffix(".lyrics.srt").is_file():
+                        from core.subtitle_export import finalize_file
+                        finalize_file(sequence, subtitle_layout)
                 stamp_xml(sequence)
             if lor_source is not None and workspace is not None:
                 _publish_native_lor_lms(

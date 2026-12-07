@@ -27,7 +27,7 @@ public class MainActivity extends Activity {
     private Spinner mode,palette,sampleLayout,sequenceChoices;
     private UiOptions options;
     private EditText variants,duration;
-    private CheckBox polish,matrix,birdsong,spatial,ac,preview,quickClip,includeBand;
+    private CheckBox polish,matrix,birdsong,spatial,ac,preview,quickClip,includeBand,subtitles;
     private TextView status,log,stepTitle,results,previewStateLabel;
     private ProgressBar progress;
     private SequencingLightShowView lightShow;
@@ -102,6 +102,9 @@ public class MainActivity extends Activity {
         panel(2);text("Helix follows the music automatically. Default colors come from your compatible template and layout.",17,Color.WHITE);
         palette=spinner(options.paletteTitles());
         text("Choose template, Christmas, warm, cool, neon, varied or workspace colors. RGB color overrides are disabled for AC/LOR.",14,Color.LTGRAY);
+        subtitles=check("Subtitles on",true);
+        select("subtitles","Optional timed lyrics · SRT");
+        text("This phone can use imported timed lyrics. Automatic transcription requires desktop Helix.",14,Color.LTGRAY);
         quickClip=check("Quick clip · sequence only the first 10 seconds",false);
         preview=check("Also make a preview with the soundtrack",true);
         text("A preview failure never takes away your sequence. Phone previews illustrate model-level effects; verify final playback in your lighting software.",14,Color.LTGRAY);
@@ -192,6 +195,7 @@ public class MainActivity extends Activity {
         variants.setText(p.getString("variants","1"));duration.setText(p.getString("duration","30"));preview.setChecked(p.getBoolean("preview",true));
         quickClip.setChecked(p.getBoolean("quick_clip",false));sampleLayout.setSelection(options.validLayoutIndex(p.getInt("sample_layout",options.defaultLayoutIndex())));
         includeBand.setChecked(p.getBoolean("band_enabled",true));
+        subtitles.setChecked(p.getBoolean("subtitles",true));
         spatial.setChecked(p.getBoolean("spatial",true));ac.setChecked(p.getBoolean("ac",false));polish.setChecked(p.getBoolean("polish",true));
         matrix.setChecked(p.getBoolean("matrix",true));birdsong.setChecked(p.getBoolean("birdsong",true));
         for(String key:selectors.keySet()){String value=p.getString("uri_"+key,"");if(!value.isEmpty()){Uri uri=Uri.parse(value);inputs.put(key,uri);selectors.get(key).setText(key+" · "+name(uri));}}
@@ -203,6 +207,7 @@ public class MainActivity extends Activity {
             .putBoolean("preview",preview.isChecked()).putBoolean("spatial",spatial.isChecked()).putBoolean("ac",ac.isChecked())
             .putBoolean("quick_clip",quickClip.isChecked()).putInt("sample_layout",sampleLayout.getSelectedItemPosition())
             .putBoolean("band_enabled",includeBand.isChecked())
+            .putBoolean("subtitles",subtitles.isChecked())
             .putBoolean("polish",polish.isChecked()).putBoolean("matrix",matrix.isChecked()).putBoolean("birdsong",birdsong.isChecked()).putInt("page",page).apply();
     }
     private void updateMode(){
@@ -228,6 +233,7 @@ public class MainActivity extends Activity {
             r.put("preview",preview.isChecked());r.put("polish",polish.isChecked());r.put("palette",options.palette(palette.getSelectedItemPosition()));
             r.put("quick_clip",quickClip.isChecked());r.put("sample_layout",options.layout(sampleLayout.getSelectedItemPosition()));
             r.put("band_enabled",includeBand.isChecked());
+            r.put("subtitles",subtitles.isChecked());
             r.put("matrix",matrix.isChecked());r.put("birdsong",birdsong.isChecked());r.put("spatial",spatial.isChecked());r.put("ac_compatible",ac.isChecked());
             JSONObject uris=new JSONObject();for(Map.Entry<String,Uri> e:inputs.entrySet())uris.put(e.getKey(),e.getValue().toString());r.put("inputs",uris);
             currentJob=new File(getFilesDir(),"jobs/"+UUID.randomUUID());getPreferences(0).edit().putString("job",currentJob.getAbsolutePath()).apply();
