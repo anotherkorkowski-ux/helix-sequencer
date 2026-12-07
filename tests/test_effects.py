@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import random
 import tempfile
 import unittest
@@ -543,6 +544,136 @@ class EffectEngineTests(unittest.TestCase):
         )
         self.assertEqual(effect_engine.dominant_band_at_time(1025, analysis), "bass")
 
+    def test_audio_reactive_beat_timeline_uses_audio_features(self) -> None:
+        audio = xsq_writer.Audio(
+            sr=44100,
+            y=np.zeros(44100, dtype=np.float32),
+            dur_s=2.0,
+            onset_ms=[0, 500, 1000],
+            beat_ms=[0, 500, 1000, 1500],
+            times_s=np.asarray([0.0, 0.5, 1.0, 1.5], dtype=float),
+            centroid=np.asarray([100.0, 4000.0, 6000.0, 2000.0], dtype=float),
+            rms01=np.asarray([0.1, 0.5, 0.9, 0.3], dtype=float),
+            bass01=np.asarray([0.2, 0.7, 0.8, 0.1], dtype=float),
+            vocal01=np.asarray([0.1, 0.4, 0.3, 0.2], dtype=float),
+            pitch_hz=np.zeros(4, dtype=float),
+        )
+
+        timeline = effect_engine.build_audio_reactive_beat_timeline(
+            audio=audio,
+            beat_ms=[0, 500, 1000, 1500],
+            onset_ms=[0, 500, 1000],
+            bar_ms=[0, 1000],
+        )
+
+        self.assertEqual(len(timeline), 4)
+        self.assertTrue(timeline[0]["downbeat"])
+        self.assertTrue(timeline[2]["downbeat"])
+        self.assertGreater(timeline[2]["energy_smooth"], timeline[0]["energy_smooth"])
+        self.assertGreater(timeline[1]["low"], timeline[0]["low"])
+
+    def test_place_audio_reactive_actions_maps_catalog_to_pools(self) -> None:
+        pools = [
+            effect_engine.SequentialPool("Mega", "mega", ["Mega 1", "Mega 2", "Mega 3"]),
+            effect_engine.SequentialPool("Stars", "stars", ["Star 1", "Star 2"]),
+        ]
+        placements: list[tuple[str, int, int, str, str, str]] = []
+
+        def add_model(model, start_ms, end_ms, label, eff="On", tpl=None, cd_key=None, cd_ms=0, stem="other"):
+            placements.append((model, start_ms, end_ms, label, eff, stem))
+
+        track: list[tuple[str, int, int]] = []
+        placed = effect_engine.place_audio_reactive_actions(
+            actions=[
+                {"time_ms": 1000, "effect": "bass_pulse", "target_hint": "large_props", "density": 0.5},
+                {"time_ms": 1500, "effect": "treble_sparkle", "target_hint": "stars_snowflakes", "density": 0.4},
+            ],
+            pools=pools,
+            pool_state={},
+            ramp_ok=True,
+            ramp_tpl=xsq_writer.EffectTemplate(settings="ramp", palette=None),
+            add_model=add_model,
+            in_blackout=lambda _t: False,
+            reactive_track=track,
+        )
+
+        self.assertGreaterEqual(placed, 2)
+        self.assertTrue(any(entry[3] == "audio_reactive_bass_pulse" for entry in placements))
+        self.assertTrue(any(entry[0].startswith("Star") for entry in placements))
+        self.assertEqual(len(track), 2)
+
+    def test_place_audio_reactive_actions_respects_intensity(self) -> None:
+        pools = [effect_engine.SequentialPool("Mega", "mega", ["Mega 1", "Mega 2", "Mega 3", "Mega 4"])]
+        actions = [
+            {"time_ms": idx * 500, "effect": "bass_pulse", "target_hint": "large_props", "density": 0.5}
+            for idx in range(8)
+        ]
+
+        def run(intensity: float) -> tuple[int, list[tuple[str, int, int]]]:
+            track: list[tuple[str, int, int]] = []
+            placements: list[tuple[str, int, int, str]] = []
+
+            def add_model(model, start_ms, end_ms, label, **_kwargs):
+                placements.append((model, start_ms, end_ms, label))
+
+            placed = effect_engine.place_audio_reactive_actions(
+                actions=actions,
+                pools=pools,
+                pool_state={},
+                ramp_ok=False,
+                ramp_tpl=xsq_writer.EffectTemplate(settings="", palette=""),
+                add_model=add_model,
+                in_blackout=lambda _t: False,
+                reactive_track=track,
+                max_actions=4,
+                intensity=intensity,
+            )
+            return placed, track
+
+        off_placed, off_track = run(0.0)
+        low_placed, low_track = run(0.5)
+        high_placed, high_track = run(2.0)
+
+        self.assertEqual(off_placed, 0)
+        self.assertEqual(off_track, [])
+        self.assertLess(len(low_track), len(high_track))
+        self.assertLess(low_placed, high_placed)
+
+    def test_place_audio_reactive_actions_caps_flash_like_fanout(self) -> None:
+        pools = [effect_engine.SequentialPool("Mega", "mega", ["Mega 1", "Mega 2", "Mega 3", "Mega 4", "Mega 5"])]
+        placements: list[tuple[str, int, int, str]] = []
+
+        def add_model(model, start_ms, end_ms, label, **_kwargs):
+            placements.append((model, start_ms, end_ms, label))
+
+        placed = effect_engine.place_audio_reactive_actions(
+            actions=[
+                {"time_ms": 1000, "effect": "drop_burst", "target_hint": "whole_house", "density": 1.0},
+                {"time_ms": 1400, "effect": "energy_wave", "target_hint": "all_models", "density": 1.0},
+            ],
+            pools=pools,
+            pool_state={},
+            ramp_ok=True,
+            ramp_tpl=xsq_writer.EffectTemplate(settings="ramp", palette=""),
+            add_model=add_model,
+            in_blackout=lambda _t: False,
+            reactive_track=[],
+            max_actions=2,
+            intensity=2.0,
+        )
+
+        drop_count = sum(1 for _model, _start, _end, label in placements if label == "audio_reactive_drop_burst")
+        wave_count = sum(1 for _model, _start, _end, label in placements if label == "audio_reactive_energy_wave")
+        self.assertEqual(placed, len(placements))
+        self.assertLessEqual(drop_count, 2)
+        self.assertGreater(wave_count, drop_count)
+
+    def test_audio_reactive_profiles_resolve_to_intensity(self) -> None:
+        self.assertEqual(effect_engine.resolve_audio_reactive_tuning(None, None), ("balanced", 1.0))
+        self.assertEqual(effect_engine.resolve_audio_reactive_tuning("showcase", None), ("showcase", 1.6))
+        self.assertEqual(effect_engine.resolve_audio_reactive_tuning("not-real", None), ("balanced", 1.0))
+        self.assertEqual(effect_engine.resolve_audio_reactive_tuning("subtle", 2.8), ("custom", 2.0))
+
     def test_classify_mir_genre_detects_edm_signature(self) -> None:
         genre = effect_engine.classify_mir_genre(
             {
@@ -625,6 +756,145 @@ class EffectEngineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             effect_engine.validate_report_payload({"audit": {"final": {"score": 0.0}}})
         effect_engine.validate_report_payload({"audit": {"final": {"score": 84.5}}})
+
+    def test_quality_score_rewards_top_show_aggregate_density(self) -> None:
+        payload = {
+            "version": "v27.3",
+            "duration_seconds": 60,
+            "effects_total": 5400,
+            "placements": {
+                "showcase_scene_arrival": 300,
+                "showcase_phrase_pickup": 340,
+                "showcase_transition": 220,
+                "audio_reactive_drop_burst": 80,
+                "audio_reactive_downbeat_flash": 34,
+                "player_piano_notes": 900,
+                "polyphonic_keyboard": 850,
+                "spatial_keyboard_arch_flow": 700,
+                "treble_sparkle": 420,
+                "mid_sweep": 360,
+                "energy_wave": 320,
+                "bass_pulse": 280,
+            },
+            "validation": {"rejected_effects_count": 0, "auto_fixes": 0, "issues": []},
+            "parsed_layout": {
+                "root_model_count": 100,
+                "submodel_count": 20,
+                "available_family_count": 10,
+            },
+            "used_targets": {
+                "root_models": 84,
+                "submodels": 8,
+                "family_count": 9,
+            },
+            "audio_reactive": {
+                "action_count": 192,
+                "timing_track_events": 180,
+            },
+            "audit": {"final": {"score": 92.0}},
+        }
+
+        quality = effect_engine.compute_quality_score(payload)
+        benchmark = quality["top_show_benchmark"]
+
+        self.assertGreaterEqual(benchmark["aggregate_changes_per_second"], 35.0)
+        self.assertGreaterEqual(benchmark["component_scores"]["technical_density"], 90.0)
+        self.assertGreaterEqual(quality["component_scores"]["top_show_benchmark"], 80.0)
+
+    def test_quality_score_penalizes_unsafe_flash_like_density(self) -> None:
+        safe_payload = {
+            "version": "v27.3",
+            "duration_seconds": 60,
+            "effects_total": 4200,
+            "placements": {
+                "showcase_scene_arrival": 260,
+                "showcase_transition": 220,
+                "audio_reactive_drop_burst": 40,
+                "audio_reactive_downbeat_flash": 28,
+                "player_piano_notes": 900,
+                "polyphonic_keyboard": 760,
+                "spatial_keyboard_arch_flow": 620,
+                "treble_sparkle": 360,
+                "mid_sweep": 330,
+                "energy_wave": 300,
+            },
+            "validation": {"rejected_effects_count": 0, "auto_fixes": 0, "issues": []},
+            "parsed_layout": {"root_model_count": 100, "submodel_count": 20, "available_family_count": 10},
+            "used_targets": {"root_models": 80, "submodels": 8, "family_count": 9},
+            "audio_reactive": {"action_count": 160, "timing_track_events": 150},
+            "audit": {"final": {"score": 92.0}},
+        }
+        unsafe_payload = json.loads(json.dumps(safe_payload))
+        unsafe_payload["placements"]["strobe_flash"] = 420
+
+        safe = effect_engine.compute_quality_score(safe_payload)["top_show_benchmark"]
+        unsafe = effect_engine.compute_quality_score(unsafe_payload)["top_show_benchmark"]
+
+        self.assertGreater(safe["component_scores"]["flash_safety"], unsafe["component_scores"]["flash_safety"])
+        self.assertLess(unsafe["score"], safe["score"])
+
+    def test_validate_report_payload_blocks_unsafe_power_report(self) -> None:
+        payload = {
+            "audit": {"final": {"score": 84.5}},
+            "power": {
+                "enabled": True,
+                "safe_after_processing": False,
+                "unknown_circuit_events": [{"prop_id": "orphan", "circuit_id": "MISSING"}],
+            },
+        }
+
+        with self.assertRaisesRegex(ValueError, "missing circuit metadata"):
+            effect_engine.validate_report_payload(payload)
+
+    def test_validate_report_payload_allows_disabled_power_report(self) -> None:
+        effect_engine.validate_report_payload(
+            {
+                "audit": {"final": {"score": 84.5}},
+                "power": {"enabled": False, "safe_after_processing": False},
+            }
+        )
+
+    def test_load_power_metadata_payload_reports_unknown_circuit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "power.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "schema": "helix.power.metadata.v1",
+                        "circuits": [{"circuit_id": "A", "breaker_limit_amps": 15}],
+                        "props": [
+                            {
+                                "prop_id": "roof",
+                                "pixels": 100,
+                                "voltage": 12,
+                                "watts_per_pixel_full_white": 0.3,
+                                "circuit_id": "MISSING",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            payload = effect_engine.load_power_metadata_payload(path)
+
+        self.assertTrue(payload["enabled"])
+        self.assertEqual(payload["analysis_status"], "metadata_only")
+        self.assertFalse(payload["safe_after_processing"])
+        self.assertEqual(payload["unknown_circuit_events"][0]["prop_id"], "roof")
+
+    def test_validate_report_payload_allows_non_enforced_power_metadata(self) -> None:
+        effect_engine.validate_report_payload(
+            {
+                "audit": {"final": {"score": 84.5}},
+                "power": {
+                    "enabled": True,
+                    "enforce": False,
+                    "safe_after_processing": False,
+                    "unknown_circuit_events": [{"prop_id": "roof"}],
+                },
+            }
+        )
 
 
 if __name__ == "__main__":

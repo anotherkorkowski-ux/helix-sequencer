@@ -113,9 +113,10 @@ def _sample_path(points: list[tuple[float, float, float]], count: int) -> list[t
     cumulative = [0.0]
     for length in seg_lengths:
         cumulative.append(cumulative[-1] + length)
-    for slot in range(max(1, count)):
-        target = 0.0 if count == 1 else (total_len * slot) / max(1, count - 1)
-        seg_index = 0
+    # Targets increase monotonically, including when adjacent vertices coincide.
+    seg_index = 0
+    for slot in range(count):
+        target = (total_len * slot) / (count - 1)
         while seg_index + 1 < len(cumulative) and cumulative[seg_index + 1] < target:
             seg_index += 1
         if seg_index >= len(points) - 1:
@@ -744,6 +745,21 @@ class ParsedLayout:
     groups: dict[str, ModelGroup]
     aliases: dict[str, str]
 
+    def detected_singing_faces(self) -> list:
+        """Discover native face definitions associated with this layout."""
+        from core.singing_face_discovery import detect_singing_faces
+        return detect_singing_faces(self.path)
+
+    def singing_face_summary(self) -> dict:
+        """Return a GUI/CLI-friendly inventory of singing-capable models."""
+        from core.singing_face_discovery import singing_face_summary
+        return singing_face_summary(self.path)
+
+    def singing_vocal_targets(self) -> list:
+        """Return existing singing-face phoneme targets for sequence generation."""
+        from core.singing_face_routing import route_singing_faces
+        return route_singing_faces(self.detected_singing_faces())
+
     def model_for(self, name: str) -> Model | None:
         target = normalize_name(name)
         if target in self.aliases:
@@ -793,6 +809,35 @@ class ParsedLayout:
         count = limit if limit is not None else _submodel_limit(category or "", model.type)
         chosen = [item.name for item in ranked[: max(1, count)]]
         return chosen if chosen else [model.name]
+
+    def expand_group_members(self, name: str, _seen: frozenset[str] | None = None) -> list[str]:
+        """Return model names inside a group, walking groups that contain groups."""
+        seen = set(_seen or ())
+        key = self.aliases.get(normalize_name(name), name)
+        group = self.groups.get(key) or self.groups.get(name)
+        if group is None or key in seen:
+            model = self.model_for(name)
+            return [model.name] if model is not None else []
+        seen.add(key)
+        expanded: list[str] = []
+        for member in group.models:
+            member_key = self.aliases.get(normalize_name(member), member)
+            if member_key in self.groups or member in self.groups:
+                expanded.extend(self.expand_group_members(member, frozenset(seen)))
+                continue
+            model = self.model_for(member)
+            expanded.append(model.name if model is not None else member)
+        return expanded
+
+    def sequence_element_type(self, name: str) -> str:
+        """xLights 2026.19 Element type: model, modelGroup, or submodel."""
+        model = self.model_for(name)
+        if model is not None and model.is_submodel:
+            return "submodel"
+        key = self.aliases.get(normalize_name(name), name)
+        if key in self.groups or name in self.groups:
+            return "modelGroup"
+        return "model"
 
 
 def _model_from_xml(model_el: ET.Element) -> Model:
@@ -939,7 +984,7 @@ def _parse_submodel_indexes(raw: str) -> list[int]:
     return sorted(index for index in indexes if index >= 0)
 
 
-def _submodel_geometry(parent: Model, sub_el: ET.Element) -> tuple[list[tuple[float, float, float]], str | None]:
+def _submodel_geometry(parent: Model, sub_el: ET.Element, *, parent_pixels: list[PixelPoint] | None = None) -> tuple[list[tuple[float, float, float]], str | None]:
     attrs = dict(sub_el.attrib)
     indexes: list[int] = []
     for key, value in attrs.items():
@@ -947,7 +992,8 @@ def _submodel_geometry(parent: Model, sub_el: ET.Element) -> tuple[list[tuple[fl
             indexes.extend(_parse_submodel_indexes(value))
     if not indexes and attrs.get("subBuffer"):
         indexes.extend(_parse_submodel_indexes(attrs.get("subBuffer", "")))
-    parent_pixels = parent.virtual_pixel_map()
+    if parent_pixels is None:
+        parent_pixels = parent.virtual_pixel_map()
     if indexes and parent_pixels:
         seen: set[int] = set()
         subset = [parent_pixels[idx] for idx in indexes if 0 <= idx < len(parent_pixels) and idx not in seen and not seen.add(idx)]
@@ -960,13 +1006,13 @@ def _submodel_geometry(parent: Model, sub_el: ET.Element) -> tuple[list[tuple[fl
     return (parent.geometry_points[:] if parent.geometry_points else [(parent.center())], role)
 
 
-def _build_submodel(parent: Model, sub_el: ET.Element) -> Model | None:
+def _build_submodel(parent: Model, sub_el: ET.Element, *, parent_pixels: list[PixelPoint] | None = None) -> Model | None:
     attrs = dict(sub_el.attrib)
     short_name = (attrs.get("name") or "").strip()
     if not short_name:
         return None
     full_name = f"{parent.name}/{short_name}"
-    geometry_points, role = _submodel_geometry(parent, sub_el)
+    geometry_points, role = _submodel_geometry(parent, sub_el, parent_pixels=parent_pixels)
     origin = geometry_points[0] if geometry_points else (parent.center())
     delta = geometry_points[-1] if geometry_points else origin
     aliases = [child.attrib.get("name", "").strip() for child in sub_el.findall("./aliases/alias") if child.attrib.get("name", "").strip()]
@@ -1041,8 +1087,13 @@ def _parse_layout_uncached(layout_path: Path) -> ParsedLayout:
         for alias in model.aliases:
             aliases[normalize_name(alias)] = model.name
         submodels: list[str] = []
-        for sub_el in model_el.findall("./subModel"):
-            submodel = _build_submodel(model, sub_el)
+        sub_elements = model_el.findall("./subModel")
+        # Dense material/pose exports can have thousands of submodels. Their
+        # immutable parent map is identical during this one parse; construct it
+        # once, then release it at the next parent instead of caching mutations.
+        parent_pixels = model.virtual_pixel_map() if sub_elements else None
+        for sub_el in sub_elements:
+            submodel = _build_submodel(model, sub_el, parent_pixels=parent_pixels)
             if submodel is None or not submodel.name:
                 continue
             models[submodel.name] = submodel

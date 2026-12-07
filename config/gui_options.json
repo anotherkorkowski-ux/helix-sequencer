@@ -1,0 +1,127 @@
+{
+  "default_layout": "allmodels",
+  "palettes": [
+    {
+      "key": "default",
+      "title": "Layout / template colors"
+    },
+    {
+      "key": "neon",
+      "title": "Musical neon"
+    },
+    {
+      "key": "christmas",
+      "title": "Christmas red, green and white"
+    },
+    {
+      "key": "warm",
+      "title": "Warm amber and gold"
+    },
+    {
+      "key": "cool",
+      "title": "Cool blue and ice"
+    },
+    {
+      "key": "random",
+      "title": "Varied colors"
+    },
+    {
+      "key": "workspace_match",
+      "title": "Match recent workspace colors"
+    }
+  ],
+  "layouts": [
+    {
+      "key": "ac16",
+      "title": "16-channel LOR AC · showcase 1",
+      "path": "fixtures/layout_bench/ac16_lor/xlights_rgbeffects.xml"
+    },
+    {
+      "key": "greg256",
+      "title": "Original Greg 256 AC",
+      "path": "xlights_rgbeffects.xml"
+    },
+    {
+      "key": "helixville2",
+      "title": "2 · Helixville 2 · expanded yard",
+      "path": "helixville2/xlights_rgbeffects.xml"
+    },
+    {
+      "key": "allmodels",
+      "title": "All Models · interim showcase 6",
+      "path": "allmodels/xlights_rgbeffects.xml"
+    },
+    {
+      "key": "helixville3",
+      "title": "4 · Helixville 3 · layered display",
+      "path": "helixville3/xlights_rgbeffects.xml"
+    },
+    {
+      "key": "helixville4",
+      "title": "5 · Helixville 4 · extravagant neighborhood",
+      "path": "helixville4/xlights_rgbeffects.xml"
+    },
+    {
+      "key": "aurora",
+      "title": "Aurora · 3D showcase",
+      "path": "showcase/Helix_Aurora/xlights_rgbeffects.xml"
+    },
+    {
+      "key": "greg256_spirals",
+      "title": "Greg 256 · three-color AC spiral trees",
+      "path": "showcase/Experimental_256_AC_Spirals/xlights_rgbeffects.xml"
+    },
+    {
+      "key": "ac64",
+      "title": "64-channel LOR AC · showcase 2",
+      "path": "fixtures/layout_bench/ac64_yard/xlights_rgbeffects.xml"
+    },
+    {
+      "key": "pixel_starter",
+      "title": "RGB starter yard · showcase 4",
+      "path": "fixtures/layout_bench/pixel_starter/xlights_rgbeffects.xml"
+    },
+    {
+      "key": "pixel_classic",
+      "title": "RGB pixel house · showcase 5",
+      "path": "fixtures/layout_bench/pixel_classic/xlights_rgbeffects.xml"
+    },
+    {
+      "key": "band_stage_bench",
+      "title": "Six-performer band stage · native review layout",
+      "path": "fixtures/layout_bench/band_stage/xlights_rgbeffects.xml"
+    },
+    {
+      "key": "wow_moire",
+      "title": "Advanced matrix and moiré · showcase 7",
+      "path": "fixtures/layout_bench/wow_moire/xlights_rgbeffects.xml"
+    },
+    {
+      "key": "wow_spirals",
+      "title": "Advanced spiral trees · showcase 8",
+      "path": "fixtures/layout_bench/wow_spirals/xlights_rgbeffects.xml"
+    },
+    {
+      "key": "wow_showcase",
+      "title": "Advanced RGB showcase · showcase 9",
+      "path": "fixtures/layout_bench/wow_showcase/xlights_rgbeffects.xml"
+    }
+  ],
+  "stages": [
+    {
+      "key": "arena",
+      "title": "Stage scenery · Helix Arena",
+      "path": "showcase/approved_concepts/15_Helix_Arena/xlights_rgbeffects.xml"
+    },
+    {
+      "key": "thunder",
+      "title": "Stage scenery · Thunder Vault",
+      "path": "showcase/approved_concepts/16_Thunder_Vault_Stage/xlights_rgbeffects.xml"
+    },
+    {
+      "key": "gravity",
+      "title": "Stage scenery · Gravity Inversion",
+      "path": "showcase/approved_concepts/31_Gravity_Inversion_Stage/xlights_rgbeffects.xml"
+    }
+  ]
+}

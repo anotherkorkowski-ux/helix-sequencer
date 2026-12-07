@@ -1,116 +1,128 @@
-# xLights Auto Sequencing Core
+# Helix Sequencer
 
-This workspace has been restructured around a smaller active surface:
+> **Sequencing, simplified.** Audio in. Lights out. Helix.
 
-- `core/` contains the sequencing engine, audio analysis, model parsing, and build orchestration.
-- `xlights/` contains the legacy-derived XSQ writer helpers and the effect catalog cache.
-- `tools/` contains shared utilities and preview rendering.
-- `ai/` contains explicit opt-in bridge stubs for future model integrations.
-- `archive/legacy_versions/` preserves older wrappers, lab scripts, and legacy entrypoints.
+A Python-based automated sequencing engine for [xLights](https://xlights.org/), transforming audio into synchronized light show sequences.
 
-## Active Structure
+## 🚀 Quick Start
 
-```text
-core/
-ai/
-xlights/
-tools/
-tests/
-archive/legacy_versions/
-main.py
-README.md
-requirements.txt
-AGENTS.md
-```
+### Prerequisites
 
-## Running The Builder
+- **Python 3.11+** or **3.12** (see [SUPPORT_MATRIX.md](docs/SUPPORT_MATRIX.md))
+- **xLights 2023.x** or **2024.x** (see [SUPPORT_MATRIX.md](docs/SUPPORT_MATRIX.md))
+- Windows 10/11, macOS 12+, or Linux (Ubuntu 20.04+)
+- ~500MB disk space for dependencies
 
-Launch the maintained GUI control center (preferred day-to-day workflow):
+### Installation
 
-```powershell
+1. **Clone the repository:**
+   ```bash
+   git clone https://github.com/ryankorkowski-boop/helix-sequencer.git
+   cd helix-sequencer
+   ```
+
+2. **Install dependencies:**
+   ```bash
+   python -m pip install --upgrade pip
+   python -m pip install -r requirements.txt
+   ```
+
+3. **Verify installation:**
+   ```bash
+   python main.py --list-profiles
+   ```
+
+### Running the Sequencer
+
+#### GUI (Recommended)
+
+Launch the interactive control center:
+
+```bash
 python gui_launcher.py
 ```
 
-or use:
-
-```powershell
+Or on Windows:
+```bash
 launch_sequencer_app.cmd
 ```
 
-List active sequencing profiles:
+#### Command Line
 
-```powershell
+List available profiles:
+```bash
 python main.py --list-profiles
 ```
 
-Run the active master profile and pass through engine arguments:
-
-```powershell
-python main.py --profile master -- --template template.xsq --audio 13.wav --no-prompt
+Run the active master profile:
+```bash
+python main.py --profile master -- \
+  --audio song.mp3 \
+  --template template.xsq \
+  --output-root outputs/
 ```
 
-Legacy version IDs still work as explicit compatibility fallbacks:
-
-```powershell
-python main.py --profile v27.3 -- --template template.xsq --audio 13.wav --no-prompt
+Run a specific version:
+```bash
+python main.py --profile v27.3 -- \
+  --audio song.mp3 \
+  --template template.xsq
 ```
 
-## Helixville Layout Builders
+## 📖 Documentation
 
-Build or refresh the dedicated Helixville 3D test show folder from your allmodels / GP baseline:
+| Document | Purpose |
+|---|---|
+| [SUPPORT_MATRIX.md](docs/SUPPORT_MATRIX.md) | Supported OS, Python, xLights versions |
+| [BETA_POLICY.md](docs/BETA_POLICY.md) | Data privacy & beta commitments |
+| [BETA_TESTER_FEEDBACK.md](docs/BETA_TESTER_FEEDBACK.md) | Copy/paste checklist for beta testers |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | How to contribute & development setup |
+| [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | Community guidelines |
+| [ROADMAP_BETA_TODO.md](ROADMAP_BETA_TODO.md) | Feature roadmap & priorities |
 
-```powershell
-python tools/build_helixville_layout.py
+## 🏗️ Project Structure
+
+```
+core/              # Sequencing engine, audio analysis, orchestration
+xlights/           # xLights file format (XSQ) writer and effect catalog
+tools/             # Shared utilities and preview rendering
+ai/                # Optional AI bridge stubs for future integrations
+tests/             # Comprehensive test suite
+docs/              # Documentation
+main.py            # CLI entrypoint
+gui_launcher.py    # GUI entrypoint
 ```
 
-Output is written to `helixville/`, including:
+## 🧪 Development
 
-- `helixville/xlights_rgbeffects.xml`
-- `helixville/xlights_rgbeffects.xbkp` (when source backup exists)
-- `helixville/helixville_manifest.json`
+### Setup
 
-Build the aligned legacy-256 based Helixville3 layout with lyric/singing-face groups:
-
-```powershell
-python tools/build_helixville3_layout.py
+```bash
+# Install dev dependencies (includes pytest, flake8, mypy)
+python -m pip install -r requirements-dev.txt
 ```
 
-Output is written to `helixville3/`, including:
+### Run tests
 
-- `helixville3/xlights_rgbeffects.xml`
-- `helixville3/helixville3_manifest.json`
-- `helixville3/HELIXVILLE3_LAYOUT_NOTES.txt`
-
-Legal source notes:
-- `docs/helixville3_legal_sources_2026-04-23.md`
-
-## hardKor AC Placement
-
-Enable the AC-first hardKor placement machine:
-
-```powershell
-python main.py --profile v27.3 -- --template template.xsq --audio 13.wav --hardkor --ac-lights-only --no-prompt
+```bash
+python -m pytest -q
 ```
 
-hardKor rules and source references:
-- `docs/hardkor_rulebook_2026-04-23.md`
+### Smoke checks
 
-## AAATEST Variant Pack
-
-Generate a multi-variant comparison pack (`.xsq` + `.mp4`) using `13.wav`:
-
-```powershell
-python tools/generate_aaatest_pack.py
+```bash
+./scripts/run_smoke.sh
+# or on Windows
+powershell -File .\scripts\run_smoke.ps1
 ```
 
-Outputs are written to `aaatest/`.
-## Notes
+## 🔒 Beta safety notes
 
-- The active maintained entrypoint is the `master` profile, currently backed by the stable `v27.3` tuning inside `core/effect_engine.py`.
-- Legacy wrappers and experimental scripts were moved instead of deleted.
-- The current restructure is intentionally conservative: proven engine code was promoted into the new folders with minimal behavioral changes.
-- AI bridges are placeholders by design. Rule-based sequencing remains the default path.
+- The project is beta software and should be treated as a local-only safety gate, not a production automation platform.
+- Use copied, permissioned input files only.
+- Keep run manifests and generated outputs in a dedicated output folder.
+- See [BETA_POLICY.md](docs/BETA_POLICY.md) and [BETA_TESTER_FEEDBACK.md](docs/BETA_TESTER_FEEDBACK.md) for policy and evidence collection.
 
-## Learning Policy
+## License
 
-Helix scoring memory is limited to Helix-generated sequence reports that carry the internal Dream Sequence Weaver watermark metadata. It does not learn from copyrighted songs, licensed vendor sequences, template files, imported third-party XSQs, or arbitrary user-provided sequence folders. Audio analysis may guide a one-time render, but persistent learning stores only Helix decisions, generated-score metrics, and generated sequence context.
+Helix Sequencer is licensed under [PolyForm Noncommercial 1.0.0](LICENSE). Personal, homeowner, hobby, and other qualifying noncommercial uses are permitted under that license. Commercial use requires a separate written commercial license from the copyright holder; commercial vendor licensing is intended to be annual. Third-party components retain their own licenses. See [NOTICE](NOTICE) and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

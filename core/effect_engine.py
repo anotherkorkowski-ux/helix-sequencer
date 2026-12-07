@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import math
@@ -19,15 +20,27 @@ import xml.etree.ElementTree as ET
 from core.lazy_imports import LazyModule
 
 from core import audit as sequence_audit
+from core import audio_trigger_routes
+from core import event_provenance
 from core import audio_intelligence as ai
 from core import chronoflow as chronoflow_engine
 from core import helixualizer as helixualizer_engine
+from core import hardkor_engine
 from core import matrix_intelligence as matrix_planner
 from core import birdsong_engine
+from core import lyric_interpreter
 from core import model_parser as xmp
+from core import orchestration_balance as balance
+from core.physical_targets import PhysicalTargets, physical_placement_block
 from core import polish as sequence_polish
 from core import rhythm_intelligence as ri
+from core import self_improving_scoring as sequence_scoring
 from core import snowman_band as snowman_band_engine
+from core import band_sync as band_sync_engine
+from core import band_planning
+from core import youtube_show_scorer
+from effects import piano_effect as piano_effect_engine
+from core import spatial_scene as spatial
 from tools.build_helpers import (
     DEFAULT_MAX_REJECTED_EFFECTS,
     DEFAULT_MIN_AUDIT_SCORE,
@@ -46,6 +59,15 @@ from xlights import xsq_writer as base
 
 librosa = LazyModule("librosa")
 np = LazyModule("numpy")
+
+
+AUDIO_REACTIVE_PROFILE_INTENSITIES: dict[str, float] = {
+    "off": 0.0,
+    "subtle": 0.55,
+    "balanced": 1.0,
+    "showcase": 1.6,
+    "max": 2.0,
+}
 
 
 @dataclass
@@ -71,6 +93,7 @@ class NoteEvent:
     notes: list[tuple[int, float]]
     part: str
     section: str
+    source_owner: dict[str, object] | None = None
 
 
 @dataclass
@@ -149,6 +172,8 @@ class RuntimeTuning:
     cane_focus: float = 1.0
     flash_guard: float = 0.80
     keyboard_mix: float = 1.0
+    require_keyboard_source_ownership: bool = False
+    keyboard_ownership_threshold: float = 0.7
     model_overrides: dict[str, str | list[str]] | None = None
     use_moises: bool = False
     moises_api_key: str | None = None
@@ -176,8 +201,12 @@ class RuntimeTuning:
     workspace_history_enabled: bool = True
     workspace_history_folder: Path | None = None
     workspace_history_limit: int = 24
+    learning_memory_enabled: bool = True
+    learning_memory_file: Path | None = None
     auto_timing_tracks: bool = True
     pixel_reactive: bool = True
+    audio_reactive_profile: str = "balanced"
+    audio_reactive_intensity: float = 1.0
     matrix_intelligence: bool = True
     video_file: Path | None = None
     blend_rules_file: Path | None = None
@@ -194,6 +223,11 @@ class RuntimeTuning:
     birdsong_intensity: float = 1.0
     birdsong_min_confidence: float = 0.45
     birdsong_profile: str = "wild"
+    hardkor_enabled: bool = False
+    hardkor_intensity: float = 1.0
+    hardkor_profile: str = "ac256"
+    power_metadata_file: Path | None = None
+    fail_on_power_risk: bool = False
 
 
 @dataclass
@@ -730,6 +764,18 @@ def normalize_palette_mode(raw: str) -> str:
     return "template"
 
 
+def normalize_audio_reactive_profile(raw: str | None) -> str:
+    value = (raw or "balanced").strip().lower().replace("-", "_").replace(" ", "_")
+    return value if value in AUDIO_REACTIVE_PROFILE_INTENSITIES else "balanced"
+
+
+def resolve_audio_reactive_tuning(profile_raw: str | None, intensity_raw: float | None) -> tuple[str, float]:
+    profile = normalize_audio_reactive_profile(profile_raw)
+    if intensity_raw is not None:
+        return "custom", base.clamp(float(intensity_raw), 0.0, 2.0)
+    return profile, AUDIO_REACTIVE_PROFILE_INTENSITIES[profile]
+
+
 def extract_palette_hexes(palette: str) -> list[str]:
     return re.findall(r"#[0-9a-fA-F]{6}", palette or "")
 
@@ -770,10 +816,9 @@ def scan_workspace_preferences(
             if "template" in path.name.lower():
                 continue
             report_path = path.with_suffix(".report.json")
-            user_learning = bool(tuning.learn_from_my_xsqs)
-            if not user_learning and ",v" not in path.name.lower():
+            if ",v" not in path.name.lower():
                 continue
-            if not user_learning and not report_path.exists():
+            if not report_path.exists():
                 continue
             if low in seen:
                 continue
@@ -796,6 +841,8 @@ def scan_workspace_preferences(
                 report_payload = json.loads(report_path.read_text(encoding="utf-8"))
             except Exception:
                 report_payload = {}
+            if not sequence_scoring.is_helix_generated_payload(report_payload):
+                continue
             quality_payload = report_payload.get("quality", {}) or {}
             profile_payload = report_payload.get("profile", {}) or {}
             quality_score = float(quality_payload.get("score", 0.0) or 0.0)
@@ -837,19 +884,165 @@ def scan_workspace_preferences(
         speed_bias=(sum(speed_biases) / len(speed_biases) if speed_biases else 1.0),
         darkness_bias=(sum(darkness_biases) / len(darkness_biases) if darkness_biases else 1.0),
         source_files=source_files[:24],
-        learned_from_user_xsqs=bool(tuning.learn_from_my_xsqs),
+        learned_from_user_xsqs=False,
     )
 
 
 def apply_workspace_learning(style: VariantStyle, workspace_history: WorkspaceHistoryProfile) -> VariantStyle:
-    if not workspace_history.learned_from_user_xsqs:
-        return style
     return replace(
         style,
         density_scale=base.clamp(style.density_scale * workspace_history.density_bias, 0.65, 1.60),
         speed_scale=base.clamp(style.speed_scale * workspace_history.speed_bias, 0.65, 1.60),
         darkness_scale=base.clamp(style.darkness_scale * workspace_history.darkness_bias, 0.65, 1.55),
     )
+
+
+_SECTION_HUES: dict[str, tuple[str, ...]] = {
+    "INTRO": ("#1D4ED8", "#22D3EE", "#4ADE80"),
+    "VERSE": ("#DC2626", "#16A34A", "#F59E0B"),
+    "PRECHORUS": ("#EA580C", "#DC2626", "#7C3AED"),
+    "CHORUS": ("#E11D48", "#FACC15", "#06B6D4"),
+    "DROP": ("#E11D48", "#A855F7", "#84CC16"),
+    "BRIDGE": ("#6D28D9", "#2563EB", "#F59E0B"),
+    "OUTRO": ("#1E3A8A", "#14B8A6", "#F59E0B"),
+}
+_WHITE_ACCENT_EFFECTS = ("strobe", "twinkle", "shimmer", "snowflake", "sparkle")
+
+
+def color_palette_table(root: ET.Element) -> list[str]:
+    for element in root.iter():
+        if str(element.tag).endswith("ColorPalettes"):
+            return [child.text or "" for child in list(element) if str(child.tag).endswith("ColorPalette")]
+    return []
+
+
+def _palette_buttons_and_checks(palette_text: str) -> tuple[dict[str, str], set[str]]:
+    buttons: dict[str, str] = {}
+    checks: set[str] = set()
+    for part in (palette_text or "").split(","):
+        token = part.strip()
+        if "=" not in token:
+            continue
+        key, value = token.split("=", 1)
+        if key.startswith("C_BUTTON_Palette"):
+            number = key.removeprefix("C_BUTTON_Palette")
+            if re.fullmatch(r"#[0-9A-Fa-f]{6}", value.strip()):
+                buttons[number] = value.strip().upper()
+        elif key.startswith("C_CHECKBOX_Palette") and value.strip() == "1":
+            checks.add(key.removeprefix("C_CHECKBOX_Palette"))
+    return buttons, checks
+
+
+def enabled_palette_hexes(palette_text: str) -> list[str]:
+    """Colors xLights will use: checked buttons, or every button when none are checked."""
+    buttons, checks = _palette_buttons_and_checks(palette_text)
+    numbers = checks if checks else set(buttons)
+    ordered = sorted(numbers, key=lambda item: int(item) if item.isdigit() else 999)
+    return [buttons[number] for number in ordered if number in buttons]
+
+
+def hex_is_near_white(color: str) -> bool:
+    raw = (color or "").strip().lstrip("#")
+    if len(raw) != 6:
+        return False
+    try:
+        red, green, blue = int(raw[0:2], 16), int(raw[2:4], 16), int(raw[4:6], 16)
+    except ValueError:
+        return False
+    peak = max(red, green, blue)
+    floor = min(red, green, blue)
+    return peak >= 200 and (peak - floor) <= 28
+
+
+def resolve_palette_text(choice: str | None, tables: list[str]) -> str:
+    text = (choice or "").strip()
+    if text.isdigit():
+        index = int(text)
+        if 0 <= index < len(tables):
+            return tables[index]
+        return ""
+    return text
+
+
+def palette_collapses_to_white(choice: str | None, tables: list[str]) -> bool:
+    """True when the effect would render with no chromatic color.
+
+    Template effects store palette="0". That index usually points at a
+    ColorPalette whose only checked color is #FFFFFF, so every copied effect
+    paints white.
+    """
+    colors = enabled_palette_hexes(resolve_palette_text(choice, tables))
+    if not colors:
+        return True
+    return all(hex_is_near_white(color) for color in colors)
+
+
+def musical_palette_string(section: str, effect_index: int, effect_name: str = "") -> str:
+    """xLights palette with several hues. White is added only for accent effects."""
+    hues = list(_SECTION_HUES.get((section or "").upper(), _SECTION_HUES["VERSE"]))
+    shift = int(effect_index) % len(hues)
+    hues = hues[shift:] + hues[:shift]
+    lowered = (effect_name or "").lower()
+    if any(token in lowered for token in _WHITE_ACCENT_EFFECTS):
+        hues.append("#F8FAFC")
+    parts: list[str] = []
+    for index, color in enumerate(hues, start=1):
+        parts.append(f"C_BUTTON_Palette{index}={color}")
+        parts.append(f"C_CHECKBOX_Palette{index}=1")
+    return ",".join(parts)
+
+
+def _color_palettes_element(root: ET.Element) -> ET.Element:
+    for child in list(root):
+        if str(child.tag).endswith("ColorPalettes"):
+            return child
+    element = ET.Element("ColorPalettes")
+    insert_at = 0
+    for index, child in enumerate(list(root)):
+        if str(child.tag).endswith("head"):
+            insert_at = index + 1
+            break
+    root.insert(insert_at, element)
+    return element
+
+
+def register_palette_index(root: ET.Element, palette_text: str) -> str:
+    """Append a ColorPalette when needed and return its index.
+
+    xLights renders the ColorPalettes entry selected by a numeric effect
+    palette. An inline palette string on the effect is ignored and the
+    sequence falls back to palette 0, which is white on the stock template.
+    """
+    parent = _color_palettes_element(root)
+    existing = [child for child in list(parent) if str(child.tag).endswith("ColorPalette")]
+    wanted = (palette_text or "").strip()
+    # Repeated adjacent musical effects commonly reuse the same palette.
+    # Check the newest entry first to avoid rescanning large palette tables.
+    if existing and (existing[-1].text or "").strip() == wanted:
+        return str(len(existing) - 1)
+    for index, child in enumerate(existing[:-1]):
+        if (child.text or "").strip() == wanted:
+            return str(index)
+    child = ET.SubElement(parent, "ColorPalette")
+    child.text = wanted
+    return str(len(existing))
+
+
+def palette_for_output(
+    choice: str | None,
+    tables: list[str],
+    *,
+    section: str,
+    effect_index: int,
+    effect_name: str,
+    root: ET.Element | None = None,
+) -> str | None:
+    if not palette_collapses_to_white(choice, tables):
+        return choice
+    text = musical_palette_string(section, effect_index, effect_name)
+    if root is None:
+        return text
+    return register_palette_index(root, text)
 
 
 def pick_palette_for_effect(
@@ -1604,7 +1797,9 @@ def pools_by_category(pools: list[SequentialPool], categories: tuple[str, ...]) 
 
 
 def analyze_harmonic(audio: base.Audio) -> HarmonicData:
-    y_harm, _ = librosa.effects.hpss(audio.y)
+    from core.bounded_audio import hpss
+    y_harm, percussive = hpss(audio.y, audio.sr)
+    del percussive
     hop = base.HOP_MS
     cqt_mag = np.abs(
         librosa.cqt(
@@ -1618,7 +1813,11 @@ def analyze_harmonic(audio: base.Audio) -> HarmonicData:
     )
     # Supplement CQT with piptrack so polyphonic note picking can use true pitch bins too.
     stft_mag = np.abs(librosa.stft(y_harm, n_fft=2048, hop_length=hop))
-    pitch_hz, pitch_mag = librosa.piptrack(S=stft_mag, sr=audio.sr, hop_length=hop, fmin=65.0, fmax=2800.0)
+    if audio.dur_s > 30:
+        from core.bounded_audio import pitch_matrices
+        pitch_hz, pitch_mag = pitch_matrices(stft_mag, sr=audio.sr, hop_length=hop, fmin=65.0, fmax=2800.0)
+    else:
+        pitch_hz, pitch_mag = librosa.piptrack(S=stft_mag, sr=audio.sr, hop_length=hop, fmin=65.0, fmax=2800.0)
     times_s = librosa.frames_to_time(np.arange(cqt_mag.shape[1]), sr=audio.sr, hop_length=hop)
     return HarmonicData(
         times_s=np.asarray(times_s),
@@ -1903,7 +2102,6 @@ def derive_multiband_analysis(audio: base.Audio) -> MultiBandAnalysis:
     spectrum = np.abs(librosa.stft(audio.y, n_fft=n_fft, hop_length=hop)) ** 2
     if spectrum.size == 0:
         return MultiBandAnalysis([], [], [], [], [], [], [], {})
-    magnitude = np.sqrt(np.maximum(0.0, np.asarray(spectrum, dtype=float)))
     frame_count = int(spectrum.shape[1])
     freqs = librosa.fft_frequencies(sr=audio.sr, n_fft=n_fft)
     frame_times = librosa.frames_to_time(np.arange(frame_count), sr=audio.sr, hop_length=hop)
@@ -1925,9 +2123,8 @@ def derive_multiband_analysis(audio: base.Audio) -> MultiBandAnalysis:
     mid_marks = _series_peak_marks(frame_times, mid_env, threshold=0.38, wait=7, gap_ms=95)
     high_marks = _series_peak_marks(frame_times, high_env, threshold=0.34, wait=6, gap_ms=80)
 
-    diff = np.diff(np.asarray(spectrum, dtype=float), axis=1)
-    flux = np.sum(np.clip(diff, 0.0, None), axis=0)
-    flux = np.pad(flux, (1, 0), mode="constant")
+    from core.bounded_audio import positive_flux, spectral_descriptors
+    flux = positive_flux(spectrum)
     flux01 = base.norm01(np.nan_to_num(np.asarray(flux, dtype=float), nan=0.0, posinf=0.0, neginf=0.0))
     flux_marks = _series_peak_marks(frame_times, flux, threshold=0.40, wait=8, gap_ms=90)
 
@@ -1958,11 +2155,13 @@ def derive_multiband_analysis(audio: base.Audio) -> MultiBandAnalysis:
             marks = [base.ms(float(frame_times[i])) for i in range(len(frame_times)) if int(dominant_idx[i]) == idx and dominant_strength[i] >= 0.28]
             dominance_marks[name] = base.compress_times_ms(marks, base.scaled_gap(180))
 
-    centroid = _align_curve(librosa.feature.spectral_centroid(S=magnitude, sr=audio.sr)[0], frame_count)
-    bandwidth = _align_curve(librosa.feature.spectral_bandwidth(S=magnitude, sr=audio.sr)[0], frame_count)
-    contrast = np.asarray(librosa.feature.spectral_contrast(S=magnitude, sr=audio.sr), dtype=float)
+    centroid, bandwidth, contrast, flatness = spectral_descriptors(spectrum, sr=audio.sr, power=True)
+    centroid = _align_curve(centroid, frame_count)
+    bandwidth = _align_curve(bandwidth, frame_count)
+    contrast = np.asarray(contrast, dtype=float)
     contrast_curve = _align_curve(np.asarray(contrast.mean(axis=0), dtype=float), frame_count)
-    flatness = _align_curve(librosa.feature.spectral_flatness(S=magnitude)[0], frame_count)
+    flatness = _align_curve(flatness, frame_count)
+    del spectrum
 
     mfcc_motion = np.zeros(frame_count, dtype=float)
     chroma_stability = np.zeros(frame_count, dtype=float)
@@ -1975,7 +2174,11 @@ def derive_multiband_analysis(audio: base.Audio) -> MultiBandAnalysis:
     except Exception:
         mfcc_motion = np.zeros(frame_count, dtype=float)
     try:
-        chroma = np.asarray(librosa.feature.chroma_cqt(y=audio.y, sr=audio.sr, hop_length=hop), dtype=float)
+        options = {}
+        if len(audio.y) > 30 * audio.sr:
+            from core.bounded_audio import estimate_tuning
+            options['tuning'] = estimate_tuning(audio.y, sr=audio.sr, bins_per_octave=36)
+        chroma = np.asarray(librosa.feature.chroma_cqt(y=audio.y, sr=audio.sr, hop_length=hop, **options), dtype=float)
         if chroma.size:
             denom = np.sum(chroma, axis=0) + 1e-9
             chroma_stability = _align_curve(np.max(chroma, axis=0) / denom, frame_count)
@@ -2656,6 +2859,189 @@ def representative_models(pool: SequentialPool | None, desired_count: int) -> li
     step = (len(pool.models) - 1) / float(count - 1)
     indices = ordered_unique([int(round(step * idx)) for idx in range(count)])
     return [pool.models[idx] for idx in indices if 0 <= idx < len(pool.models)]
+
+
+def build_audio_reactive_beat_timeline(
+    *,
+    audio: base.Audio,
+    beat_ms: list[int],
+    onset_ms: list[int],
+    bar_ms: list[int],
+) -> list[dict[str, object]]:
+    if not beat_ms:
+        return []
+    centroid01 = base.norm01(np.asarray(audio.centroid, dtype=float)) if len(audio.centroid) else np.asarray([], dtype=float)
+    timeline: list[dict[str, object]] = []
+    for idx, t_ms in enumerate(beat_ms):
+        t_s = float(t_ms) / 1000.0
+        high = _safe_feature_sample(audio.times_s, centroid01, t_s)
+        nearest_onset = ai.nearest_mark_distance_ms(int(t_ms), onset_ms)
+        nearest_bar = ai.nearest_mark_distance_ms(int(t_ms), bar_ms) if bar_ms else None
+        downbeat = (nearest_bar is not None and nearest_bar <= 90) if bar_ms else (idx % 4) == 0
+        timeline.append(
+            {
+                "time_ms": int(t_ms),
+                "downbeat": bool(downbeat),
+                "energy": round(_safe_feature_sample(audio.times_s, audio.rms01, t_s), 4),
+                "energy_smooth": round(_mean_feature_sample(audio.times_s, audio.rms01, t_s, radius_s=0.18), 4),
+                "onset": 1.0 if nearest_onset is not None and nearest_onset <= 80 else 0.0,
+                "brightness": round(high, 4),
+                "low": round(_safe_feature_sample(audio.times_s, audio.bass01, t_s), 4),
+                "mid": round(_safe_feature_sample(audio.times_s, audio.vocal01, t_s), 4),
+                "high": round(high, 4),
+                "beat_phase": 0.0 if downbeat else round((idx % 4) / 4.0, 4),
+            }
+        )
+    return timeline
+
+
+def place_audio_reactive_actions(
+    *,
+    actions: list[dict[str, object]],
+    pools: list[SequentialPool],
+    pool_state: dict[str, int],
+    ramp_ok: bool,
+    ramp_tpl: base.EffectTemplate,
+    add_model,
+    in_blackout,
+    reactive_track: list[tuple[str, int, int]],
+    max_actions: int = 96,
+    intensity: float = 1.0,
+) -> int:
+    placed = 0
+    intensity = base.clamp(float(intensity), 0.0, 2.0)
+    if intensity <= 0.0:
+        return 0
+    action_limit = max(0, int(round(float(max_actions) * intensity)))
+    for idx, action in enumerate(actions[:action_limit]):
+        t_ms = _safe_int(action.get("time_ms", 0))
+        if in_blackout(t_ms):
+            continue
+        pool = select_audio_reactive_pool(pools, pool_state, action, idx)
+        if pool is None:
+            continue
+        effect_name = str(action.get("effect", "audio_reactive") or "audio_reactive")
+        duration = audio_reactive_duration_ms(effect_name, action, intensity=intensity)
+        start_ms = max(0, t_ms - (duration // 4 if effect_name in {"downbeat_flash", "drop_burst"} else 0))
+        end_ms = start_ms + duration
+        density = float(action.get("density", 0.4) or 0.4) * (0.72 + (0.42 * intensity))
+        target_cap = 2 if effect_name in {"downbeat_flash", "drop_burst"} else 5
+        target_count = max(1, min(target_cap, int(round(1 + (density * 4)))))
+        targets = representative_models(pool, target_count)
+        if not targets:
+            continue
+        runtime_effect = "Ramp" if ramp_ok and effect_name in {"mid_sweep", "energy_wave", "build_ramp"} else "On"
+        template = ramp_tpl if runtime_effect == "Ramp" else None
+        stem = "bass" if effect_name == "bass_pulse" else "drums" if effect_name in {"downbeat_flash", "drop_burst"} else "other"
+        label = f"audio_reactive_{effect_name}"
+        final_end = end_ms
+        for target_idx, model in enumerate(targets):
+            offset = target_idx * (24 if effect_name in {"mid_sweep", "energy_wave", "build_ramp"} else 12)
+            model_start = start_ms + offset
+            model_end = end_ms + offset
+            add_model(
+                model,
+                model_start,
+                model_end,
+                label,
+                eff=runtime_effect,
+                tpl=template,
+                cd_key=f"audio_reactive_{effect_name}_{model}",
+                cd_ms=max(120, duration // 2),
+                stem=stem,
+            )
+            final_end = max(final_end, model_end)
+            placed += 1
+        reactive_track.append((f"{effect_name}:{pool.name}", start_ms, final_end))
+    return placed
+
+
+def select_audio_reactive_pool(
+    pools: list[SequentialPool],
+    pool_state: dict[str, int],
+    action: dict[str, object],
+    index: int,
+) -> SequentialPool | None:
+    hint = str(action.get("target_hint", "") or "")
+    if hint == "whole_house":
+        categories = ("mega", "gt", "line", "arch", "canes_combo")
+    elif hint == "large_props":
+        categories = ("mega", "gt", "matrix", "line")
+    elif hint == "arches_lines":
+        categories = ("arch", "line")
+    elif hint == "stars_snowflakes":
+        categories = ("stars", "snowflakes")
+    elif hint == "sequential_groups":
+        categories = ("line", "arch", "canes_combo", "mega", "gt")
+    elif hint == "small_props":
+        categories = ("stars", "snowflakes", "spinner")
+    else:
+        categories = ("mega", "gt", "line", "arch", "stars", "snowflakes")
+    return select_preferred_pool(pools, categories, pool_state, f"audio_reactive_{hint}_{index}", require_multiple=False)
+
+
+def audio_reactive_duration_ms(effect_name: str, action: dict[str, object], *, intensity: float = 1.0) -> int:
+    duration_by_effect = {
+        "downbeat_flash": 110,
+        "bass_pulse": 170,
+        "mid_sweep": 300,
+        "treble_sparkle": 130,
+        "energy_wave": 380,
+        "build_ramp": 460,
+        "drop_burst": 210,
+        "quiet_shimmer": 520,
+    }
+    base_duration = duration_by_effect.get(effect_name, 180)
+    density = max(0.1, min(1.0, float(action.get("density", 0.5) or 0.5)))
+    intensity_scale = 0.82 + (0.24 * base.clamp(float(intensity), 0.0, 2.0))
+    return max(80, int(round(base_duration * (0.78 + (density * 0.44)) * intensity_scale)))
+
+
+def _safe_feature_sample(times_s: np.ndarray, values: np.ndarray, t_s: float) -> float:
+    value = base.nearest(times_s, values, t_s)
+    if not np.isfinite(value):
+        return 0.0
+    return float(base.clamp(value, 0.0, 1.0))
+
+
+def _mean_feature_sample(times_s: np.ndarray, values: np.ndarray, t_s: float, *, radius_s: float) -> float:
+    if len(times_s) == 0 or len(values) == 0:
+        return 0.0
+    times = np.asarray(times_s, dtype=float)
+    vals = np.asarray(values, dtype=float)
+    mask = (times >= (t_s - radius_s)) & (times <= (t_s + radius_s))
+    if not np.any(mask):
+        return _safe_feature_sample(times_s, values, t_s)
+    return float(base.clamp(float(np.mean(vals[mask])), 0.0, 1.0))
+
+
+def _safe_int(value: object, default: int = 0) -> int:
+    try:
+        return int(value)
+    except Exception:
+        return default
+
+
+def spatialize_pool_for_family(
+    pool: SequentialPool | None,
+    scene: spatial.SpatialScene | None,
+    family: str,
+    *,
+    reverse: bool = False,
+    path_style: str | None = None,
+) -> SequentialPool | None:
+    if pool is None or scene is None or len(pool.models) < 2:
+        return pool
+    ordered = spatial.order_names_for_family(
+        scene,
+        pool.models,
+        family,
+        path_style=path_style,
+        reverse=reverse,
+    )
+    if not ordered or ordered == pool.models:
+        return pool
+    return replace(pool, models=ordered)
 
 
 def intentional_scene_blueprint(part_label: str) -> dict[str, tuple[str, ...]]:
@@ -3756,6 +4142,7 @@ def place_orbital_sweep(
     in_blackout,
     piano_track: list[tuple[str, int, int]],
     sweep_track: list[tuple[str, int, int]],
+    spatial_scene_model: spatial.SpatialScene | None = None,
 ) -> None:
     orbit_pools = [
         pool
@@ -3777,7 +4164,12 @@ def place_orbital_sweep(
             part = part_for_time(parts, st)
             if part in {"INTRO", "OUTRO"} and (i % 2 == 1):
                 continue
-            pool = orbit_pools[i % len(orbit_pools)]
+            pool = spatialize_pool_for_family(
+                orbit_pools[i % len(orbit_pools)],
+                spatial_scene_model,
+                "orbit_rotation",
+                reverse=(i % 2 == 1),
+            ) or orbit_pools[i % len(orbit_pools)]
             if len(pool.models) < 2:
                 continue
             add_sweep(
@@ -3809,7 +4201,12 @@ def place_orbital_sweep(
     for i, t_ms in enumerate(kicks):
         if in_blackout(t_ms):
             continue
-        pool = orbit_pools[i % len(orbit_pools)]
+        pool = spatialize_pool_for_family(
+            orbit_pools[i % len(orbit_pools)],
+            spatial_scene_model,
+            "orbit_rotation",
+            reverse=(i % 2 == 1),
+        ) or orbit_pools[i % len(orbit_pools)]
         count = len(pool.models)
         if count == 0:
             continue
@@ -3836,7 +4233,11 @@ def place_orbital_sweep(
     for idx, event in enumerate(note_events):
         if (idx % 4) != 0 or in_blackout(event.start_ms):
             continue
-        pool = orbit_pools[idx % len(orbit_pools)]
+        pool = spatialize_pool_for_family(
+            orbit_pools[idx % len(orbit_pools)],
+            spatial_scene_model,
+            "orbit_rotation",
+        ) or orbit_pools[idx % len(orbit_pools)]
         targets = map_notes_to_models(pool, event, pool_state, style, rng)
         _placed, phrase_end = place_note_phrase(add_model, pool, event, targets[:3], style, rng, ramp_ok, ramp_tpl)
         piano_track.append((f"{pool.name}:orbit_note", event.start_ms, phrase_end))
@@ -4400,6 +4801,7 @@ def place_wave_burst_director(
     in_blackout,
     piano_track: list[tuple[str, int, int]],
     sweep_track: list[tuple[str, int, int]],
+    spatial_scene_model: spatial.SpatialScene | None = None,
 ) -> None:
     previous_avg: float | None = None
     dramatic_parts = {"PRECHORUS", "CHORUS", "BRIDGE"}
@@ -4425,6 +4827,11 @@ def place_wave_burst_director(
         local_bars = [mark for mark in bar_ms if part.start_ms <= mark < part.end_ms] or [part.start_ms]
         local_beats = [mark for mark in beat_ms if part.start_ms <= mark < part.end_ms]
         local_events = [event for event in note_events if part.start_ms <= event.start_ms < part.end_ms]
+
+        foundation_pool = spatialize_pool_for_family(foundation_pool, spatial_scene_model, "wave_propagation")
+        beat_pool = spatialize_pool_for_family(beat_pool, spatial_scene_model, "wave_propagation")
+        contour_pool = spatialize_pool_for_family(contour_pool, spatial_scene_model, "wave_propagation")
+        accent_pool = spatialize_pool_for_family(accent_pool, spatial_scene_model, "radial_burst")
 
         foundation_targets = representative_models(
             foundation_pool,
@@ -5804,7 +6211,7 @@ def place_pixel_reactive_score(
     return len(pixel_track)
 
 
-def place_xtreme_essentials(
+def place_mapped_essentials(
     style: VariantStyle,
     pools: list[SequentialPool],
     layout: base.Layout,
@@ -5855,7 +6262,7 @@ def place_xtreme_essentials(
                 target,
                 part.start_ms,
                 min(part.end_ms, part.start_ms + max(150, base.scaled_dur(210))),
-                "xtreme_wholehouse",
+                "mapped_wholehouse",
                 eff="Ramp" if ramp_ok and part.label in {"PRECHORUS", "BRIDGE"} else "On",
                 tpl=ramp_tpl if ramp_ok and part.label in {"PRECHORUS", "BRIDGE"} else None,
                 stem="other",
@@ -5866,7 +6273,7 @@ def place_xtreme_essentials(
                 color_target,
                 part.start_ms,
                 min(part.end_ms, part.start_ms + max(110, base.scaled_dur(160))),
-                "xtreme_color_pickup",
+                "mapped_color_pickup",
                 stem="other",
             )
         if flood_pool is not None:
@@ -5876,10 +6283,10 @@ def place_xtreme_essentials(
                 if in_blackout(t_ms) or (idx % stride) != 0:
                     continue
                 target = flood_pool.models[idx % len(flood_pool.models)]
-                add_model(target, t_ms, t_ms + max(70, base.scaled_dur(95)), "xtreme_flood_hit", eff="Shimmer", stem="vocals")
+                add_model(target, t_ms, t_ms + max(70, base.scaled_dur(95)), "mapped_flood_hit", eff="Shimmer", stem="vocals")
 
 
-def place_xtreme_submodel(
+def place_mapped_submodel(
     style: VariantStyle,
     pools: list[SequentialPool],
     layout: base.Layout,
@@ -5933,16 +6340,16 @@ def place_xtreme_submodel(
                 if in_blackout(t_ms) or (beat_idx % stride) != 0:
                     continue
                 target = detail_targets[beat_idx % len(detail_targets)]
-                add_model(target, t_ms, t_ms + max(85, base.scaled_dur(120)), "xtreme_notes_lane", eff="Bars", stem="other")
+                add_model(target, t_ms, t_ms + max(85, base.scaled_dur(120)), "mapped_notes_lane", eff="Bars", stem="other")
         if flood_pool is not None and part.label in {"PRECHORUS", "CHORUS", "BRIDGE"}:
             for event_idx, event in enumerate(local_events[::4]):
                 if in_blackout(event.start_ms):
                     continue
                 target = flood_pool.models[event_idx % len(flood_pool.models)]
-                add_model(target, event.start_ms, min(part.end_ms, event.start_ms + max(90, base.scaled_dur(130))), "xtreme_flood_punct", eff="Strobe", stem="vocals")
+                add_model(target, event.start_ms, min(part.end_ms, event.start_ms + max(90, base.scaled_dur(130))), "mapped_flood_punct", eff="Strobe", stem="vocals")
 
 
-def place_xtreme_showcase(
+def place_mapped_showcase(
     style: VariantStyle,
     pools: list[SequentialPool],
     layout: base.Layout,
@@ -5999,14 +6406,14 @@ def place_xtreme_showcase(
                 if in_blackout(t_ms):
                     continue
                 target = group_targets[(part_idx + idx) % len(group_targets)]
-                add_model(target, t_ms, min(part.end_ms, t_ms + max(100, base.scaled_dur(150))), "xtreme_group_hit", stem="other")
+                add_model(target, t_ms, min(part.end_ms, t_ms + max(100, base.scaled_dur(150))), "mapped_group_hit", stem="other")
         if flood_pool is not None:
             for idx, t_ms in enumerate(local_snares[::2]):
                 if in_blackout(t_ms):
                     continue
                 target = flood_pool.models[idx % len(flood_pool.models)]
                 eff_name = "Strobe" if (idx % 3) == 0 else "Shimmer"
-                add_model(target, t_ms, t_ms + max(75, base.scaled_dur(95)), "xtreme_flood_blast", eff=eff_name, stem="vocals")
+                add_model(target, t_ms, t_ms + max(75, base.scaled_dur(95)), "mapped_flood_blast", eff=eff_name, stem="vocals")
 
 
 def place_hierarchy_roles(
@@ -6225,6 +6632,7 @@ def place_intensity_waves(
     add_model,
     in_blackout,
     sweep_track: list[tuple[str, int, int]],
+    spatial_scene_model: spatial.SpatialScene | None = None,
 ) -> None:
     wave_pools = [
         pool
@@ -6244,7 +6652,11 @@ def place_intensity_waves(
             continue
         if (idx % (2 if part == "CHORUS" else 3)) != 0:
             continue
-        pool = wave_pools[idx % len(wave_pools)]
+        pool = spatialize_pool_for_family(
+            wave_pools[idx % len(wave_pools)],
+            spatial_scene_model,
+            "wave_propagation",
+        ) or wave_pools[idx % len(wave_pools)]
         targets = representative_models(pool, 1 if part == "PRECHORUS" else 2)
         span_end = t_ms
         for step, model in enumerate(targets):
@@ -6260,7 +6672,11 @@ def place_intensity_waves(
             continue
         if event.part not in {"PRECHORUS", "CHORUS", "BRIDGE"}:
             continue
-        pool = wave_pools[(event_idx + len(event.notes)) % len(wave_pools)]
+        pool = spatialize_pool_for_family(
+            wave_pools[(event_idx + len(event.notes)) % len(wave_pools)],
+            spatial_scene_model,
+            "wave_propagation",
+        ) or wave_pools[(event_idx + len(event.notes)) % len(wave_pools)]
         targets = map_notes_to_models(pool, event, pool_state, style, rng)[: max(1, min(2, len(event.notes)))]
         span_end = event.start_ms
         for step, model in enumerate(targets):
@@ -6548,10 +6964,24 @@ def spatial_ordered_models(
     coords: dict[str, tuple[float, float]] | None,
     rng: random.Random,
     path_style: str = "left_to_right",
+    *,
+    scene: spatial.SpatialScene | None = None,
+    family: str = "trajectory_travel",
 ) -> list[str]:
     dedup = unique_models([model for model in models if model])
     if not dedup:
         return []
+    if scene is not None:
+        ordered = spatial.order_names_for_family(
+            scene,
+            dedup,
+            family,
+            path_style=path_style,
+        )
+        if ordered:
+            seen = {model.lower() for model in ordered}
+            ordered.extend(model for model in dedup if model.lower() not in seen)
+            return ordered
     if not coords:
         return dedup
     usable = [model for model in dedup if model in coords]
@@ -6604,6 +7034,7 @@ def build_spatial_keyboard_routes(
     *,
     route_style: str = "left_to_right",
     awareness: float = 0.0,
+    scene: spatial.SpatialScene | None = None,
 ) -> list[KeyboardRoute]:
     routes: list[KeyboardRoute] = []
 
@@ -6617,7 +7048,18 @@ def build_spatial_keyboard_routes(
         clusters: list[list[str]] | None = None,
         spatial: bool = True,
     ) -> None:
-        ordered = spatial_ordered_models(models, coords, rng, path_style=route_style) if spatial else unique_models(models)
+        ordered = (
+            spatial_ordered_models(
+                models,
+                coords,
+                rng,
+                path_style=route_style,
+                scene=scene,
+                family="trajectory_travel",
+            )
+            if spatial
+            else unique_models(models)
+        )
         if len(ordered) < minimum:
             return
         usable_clusters = clusters
@@ -7929,6 +8371,103 @@ def _score_maximum(value: float, *, target: float, ceiling: float) -> float:
     return max(0.0, 100.0 * (ceiling - value) / span)
 
 
+def _placement_token_count(placements: Mapping[str, object], tokens: tuple[str, ...]) -> int:
+    total = 0
+    for label, count in placements.items():
+        lowered = str(label).lower()
+        if any(token in lowered for token in tokens):
+            total += int(count or 0)
+    return total
+
+
+def _compute_top_show_benchmark(
+    *,
+    duration_s: float,
+    effects_total: int,
+    placements: Mapping[str, object],
+    audio_reactive: Mapping[str, object],
+    density_per_second: float,
+    structure_score: float,
+    keyboard_score: float,
+    coverage_score: float,
+    family_diversity_score: float,
+    dominance_score: float,
+) -> dict[str, object]:
+    audio_events = int(audio_reactive.get("timing_track_events", 0) or 0)
+    audio_actions = int(audio_reactive.get("action_count", 0) or 0)
+    audio_sync_density = (audio_events + audio_actions) / duration_s
+
+    flash_like = _placement_token_count(
+        placements,
+        ("flash", "strobe", "burst", "impact", "drop"),
+    )
+    flash_like_per_second = flash_like / duration_s
+
+    attention_tokens = _placement_token_count(
+        placements,
+        ("vocal", "keyboard", "piano", "phrase", "scene", "transition", "call", "response"),
+    )
+    anticipation_tokens = _placement_token_count(
+        placements,
+        ("build", "ramp", "lift", "transition", "phrase_pickup"),
+    )
+    release_tokens = _placement_token_count(
+        placements,
+        ("drop", "impact", "downbeat", "accent", "arrival"),
+    )
+
+    density_score = _score_band(
+        density_per_second,
+        good_low=35.0,
+        good_high=180.0,
+        hard_low=8.0,
+        hard_high=300.0,
+    )
+    sync_score = _score_minimum(audio_sync_density, floor=0.2, target=4.0)
+    attention_score = _score_minimum(attention_tokens / max(1, effects_total), floor=0.04, target=0.32)
+    anticipation_score = _score_minimum(anticipation_tokens / max(1, effects_total), floor=0.01, target=0.12)
+    release_score = _score_minimum(release_tokens / max(1, effects_total), floor=0.01, target=0.10)
+    psychology_score = (
+        attention_score * 0.34
+        + anticipation_score * 0.24
+        + release_score * 0.24
+        + dominance_score * 0.18
+    )
+    flash_safety_score = _score_maximum(flash_like_per_second, target=2.7, ceiling=5.5)
+    clarity_score = (coverage_score * 0.36) + (family_diversity_score * 0.34) + (dominance_score * 0.30)
+    musicality_score = (structure_score * 0.42) + (keyboard_score * 0.24) + (sync_score * 0.34)
+    score = (
+        density_score * 0.22
+        + musicality_score * 0.24
+        + clarity_score * 0.18
+        + psychology_score * 0.18
+        + flash_safety_score * 0.18
+    )
+    return {
+        "score": round(score, 1),
+        "grade": letter_grade(score),
+        "aggregate_changes_per_second": round(density_per_second, 2),
+        "audio_sync_events_per_second": round(audio_sync_density, 2),
+        "flash_like_changes_per_second": round(flash_like_per_second, 2),
+        "target_changes_per_second": "35-180 aggregate effect placements/sec",
+        "flash_safety_target": "<=2.7 high-contrast flash-like placements/sec",
+        "component_scores": {
+            "technical_density": round(density_score, 1),
+            "musicality": round(musicality_score, 1),
+            "clarity": round(clarity_score, 1),
+            "psychology": round(psychology_score, 1),
+            "flash_safety": round(flash_safety_score, 1),
+        },
+        "psychology_principles": [
+            "attention steering",
+            "anticipation and release",
+            "Gestalt grouping",
+            "motion continuity",
+            "contrast adaptation",
+        ],
+    }
+
+
 def letter_grade(score: float) -> str:
     if score >= 97:
         return "A+"
@@ -7976,8 +8515,8 @@ def compute_quality_score(payload: dict) -> dict:
         density_target = 130.0
         density_ceiling = 230.0
     elif version_family is not None and version_family >= 22:
-        density_target = 118.0
-        density_ceiling = 205.0
+        density_target = 180.0
+        density_ceiling = 300.0
     density_score = _score_maximum(density_per_second, target=density_target, ceiling=density_ceiling)
 
     structure_tokens = sum(
@@ -8053,6 +8592,19 @@ def compute_quality_score(payload: dict) -> dict:
         family_diversity_ratio = 0.0
         family_diversity_score = 96.0 if version_family is not None and version_family >= 20 else 78.0
 
+    top_show_benchmark = _compute_top_show_benchmark(
+        duration_s=duration_s,
+        effects_total=effects_total,
+        placements=placements,
+        audio_reactive=payload.get("audio_reactive", {}) or {},
+        density_per_second=density_per_second,
+        structure_score=structure_score,
+        keyboard_score=keyboard_score,
+        coverage_score=coverage_score,
+        family_diversity_score=family_diversity_score,
+        dominance_score=dominance_score,
+    )
+
     overall = (
         density_score * 0.16
         + structure_score * 0.22
@@ -8063,6 +8615,8 @@ def compute_quality_score(payload: dict) -> dict:
         + family_diversity_score * 0.06
         + dominance_score * 0.04
     )
+    benchmark_score = float(top_show_benchmark.get("score", 0.0) or 0.0)
+    overall = (overall * 0.88) + (benchmark_score * 0.12)
     audit_score = float(audit_payload.get("score", 0.0) or 0.0)
     if audit_score > 0.0:
         overall = (overall * 0.88) + (audit_score * 0.12)
@@ -8083,8 +8637,17 @@ def compute_quality_score(payload: dict) -> dict:
         strengths.append("No single placement family overwhelmed the sequence.")
     if audit_score >= 88:
         strengths.append("Post-pass audit confirmed strong balance, coverage, and musical flow.")
-    if density_score < 68:
+    if benchmark_score >= 88:
+        strengths.append("Top-show benchmark sees strong aggregate density, musicality, and perceptual structure.")
+    benchmark_components = top_show_benchmark.get("component_scores", {}) or {}
+    benchmark_density_score = float(benchmark_components.get("technical_density", 0.0) or 0.0)
+    benchmark_flash_safety_score = float(benchmark_components.get("flash_safety", 0.0) or 0.0)
+    if density_score < 68 and benchmark_density_score < 75:
         cautions.append("Effect density is still pushing busy; consider fewer simultaneous accents.")
+    if benchmark_score < 75:
+        cautions.append("Top-show benchmark needs better balance between technical density, clarity, and safe flash rate.")
+    if benchmark_flash_safety_score < 70:
+        cautions.append("High-contrast flash-like events are too frequent; move density into sweeps, note lanes, and textures.")
     if keyboard_score < 65:
         cautions.append("Keyboard or polyphonic logic may be dominating the visual read.")
     if coverage_score < 60:
@@ -8119,8 +8682,10 @@ def compute_quality_score(payload: dict) -> dict:
             "detail": round(detail_score, 1),
             "family_diversity": round(family_diversity_score, 1),
             "dominance": round(dominance_score, 1),
+            "top_show_benchmark": round(benchmark_score, 1),
             "audit": round(audit_score, 1),
         },
+        "top_show_benchmark": top_show_benchmark,
         "strengths": strengths[:4],
         "cautions": cautions[:4],
     }
@@ -8130,11 +8695,155 @@ def write_report(path: Path, payload: dict) -> None:
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
+def read_report_payload(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
 def validate_report_payload(payload: dict) -> None:
     audit_final = ((payload.get("audit", {}) or {}).get("final", {}) or {})
     audit_score = float(audit_final.get("score", 0.0) or 0.0)
     if audit_score <= 0.0:
         raise ValueError("report payload missing non-zero audit.final.score")
+    validate_power_report_payload(payload.get("power", {}) or {})
+
+
+def validate_power_report_payload(power_payload: dict) -> None:
+    if not bool(power_payload.get("enabled", False)):
+        return
+    if not bool(power_payload.get("enforce", True)):
+        return
+    if bool(power_payload.get("safe_after_processing", False)):
+        return
+    unknown = list(power_payload.get("unknown_circuit_events", []) or [])
+    residual = list(power_payload.get("residual_overload_events", []) or [])
+    if unknown:
+        raise ValueError("power report unsafe: missing circuit metadata")
+    if residual:
+        raise ValueError("power report unsafe: residual circuit overload")
+    raise ValueError("power report unsafe after processing")
+
+
+def _power_number(payload: dict, key: str, default: float) -> float:
+    try:
+        return float(payload.get(key, default))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def load_power_metadata_payload(path: Path | None) -> dict:
+    if path is None:
+        return {
+            "enabled": False,
+            "configured": False,
+            "safe_after_processing": True,
+            "max_amps_by_circuit": {},
+            "corrections_applied": [],
+            "frames_adjusted": 0,
+            "near_limit_events": [],
+            "residual_overload_events": [],
+            "unknown_circuit_events": [],
+            "reason": "not_configured",
+        }
+    source_path = Path(path)
+    payload = json.loads(source_path.read_text(encoding="utf-8"))
+    circuits_raw = list(payload.get("circuits", []) or [])
+    props_raw = list(payload.get("props", []) or [])
+    circuit_ids = {str(item.get("circuit_id", "")).strip() for item in circuits_raw if isinstance(item, dict)}
+    circuit_ids.discard("")
+    unknown_circuit_events: list[dict[str, object]] = []
+    props: list[dict[str, object]] = []
+    circuits: list[dict[str, object]] = []
+
+    for item in circuits_raw:
+        if not isinstance(item, dict):
+            continue
+        circuit_id = str(item.get("circuit_id", "")).strip()
+        if not circuit_id:
+            continue
+        circuits.append(
+            {
+                "circuit_id": circuit_id,
+                "breaker_limit_amps": _power_number(item, "breaker_limit_amps", 15.0),
+                "safe_utilization": _power_number(item, "safe_utilization", 0.8),
+                "voltage": _power_number(item, "voltage", 120.0),
+            }
+        )
+
+    for item in props_raw:
+        if not isinstance(item, dict):
+            continue
+        prop_id = str(item.get("prop_id", "")).strip()
+        circuit_id = str(item.get("circuit_id", "")).strip()
+        if not prop_id:
+            continue
+        props.append(
+            {
+                "prop_id": prop_id,
+                "pixels": int(_power_number(item, "pixels", 0.0)),
+                "voltage": _power_number(item, "voltage", 12.0),
+                "watts_per_pixel_full_white": _power_number(item, "watts_per_pixel_full_white", 0.3),
+                "circuit_id": circuit_id,
+                "priority": str(item.get("priority", "background") or "background"),
+            }
+        )
+        if circuit_id not in circuit_ids:
+            unknown_circuit_events.append(
+                {
+                    "prop_id": prop_id,
+                    "circuit_id": circuit_id,
+                    "reason": "missing_circuit_metadata",
+                }
+            )
+
+    return {
+        "enabled": True,
+        "enforce": False,
+        "configured": True,
+        "analysis_status": "metadata_only",
+        "safe_after_processing": len(unknown_circuit_events) == 0,
+        "source": str(source_path),
+        "schema": str(payload.get("schema", "helix.power.metadata.v1")),
+        "prop_count": len(props),
+        "circuit_count": len(circuits),
+        "props": props[:500],
+        "circuits": circuits[:200],
+        "max_amps_by_circuit": {},
+        "corrections_applied": [],
+        "frames_adjusted": 0,
+        "near_limit_events": [],
+        "residual_overload_events": [],
+        "unknown_circuit_events": unknown_circuit_events,
+        "reason": "frame_sampling_not_configured",
+    }
+
+
+def build_self_scoring_payload(payload: dict, weights: dict[str, float] | None = None) -> dict:
+    score = sequence_scoring.score_sequence(payload, weights)
+    audit_final = ((payload.get("audit", {}) or {}).get("final", {}) or {})
+    section_scores = [
+        {
+            "label": section.get("label", ""),
+            "start_ms": int(section.get("start_ms", 0) or 0),
+            "end_ms": int(section.get("end_ms", 0) or 0),
+            "energy": float(section.get("energy", 0.0) or 0.0),
+            "audit_score": float(section.get("score", 0.0) or 0.0),
+            "coverage_ratio": float(section.get("coverage_ratio", 0.0) or 0.0),
+            "density": float(section.get("density", 0.0) or 0.0),
+        }
+        for section in (audit_final.get("section_scores") or [])
+        if isinstance(section, dict)
+    ]
+    result = score.as_dict()
+    result["segment_scores"] = section_scores[:96]
+    result["debug"] = {
+        "metric_breakdown": result["metrics"],
+        "weights_adjustable": True,
+        "learning_source_policy": "helix_generated_sequences_only",
+    }
+    return result
 
 
 def compute_vendor_bar_verdict(
@@ -8186,6 +8895,14 @@ def write_sequence_notes(path: Path, payload: dict) -> None:
     snowman_debug = snowman_band.get("debug", {}) or {}
     snowman_face_routing = snowman_band.get("face_routing", {}) or {}
     snowman_kit = snowman_band.get("kit", {}) or {}
+    lyrics_payload = payload.get("lyrics", {}) or {}
+    lyric_interpreter_payload = lyrics_payload.get("interpreter", {}) or {}
+    lyric_repeats = lyric_interpreter_payload.get("repeated_phrases", []) or []
+    lyric_repeat_preview = ", ".join(
+        str(item.get("phrase", "")).strip()
+        for item in lyric_repeats[:3]
+        if str(item.get("phrase", "")).strip()
+    )
     matrix_params = matrix_intel.get("matrix_params", {}) or {}
     matrix_classification = matrix_intel.get("classification", {}) or {}
     matrix_video = matrix_intel.get("video_data", {}) or {}
@@ -8257,6 +8974,10 @@ def write_sequence_notes(path: Path, payload: dict) -> None:
         f"- Performer cue count: {snowman_debug.get('total_cue_count', 0)}",
         f"- Lyric visemes: {snowman_debug.get('lyric_cues', 0)}",
         f"- Drum kit: {', '.join(snowman_kit.get('components', []))}",
+        f"- Lyric interpreter mood: {lyric_interpreter_payload.get('overall_mood', '')}",
+        f"- Lyric trigger hits: {len(lyric_interpreter_payload.get('trigger_hits', []) or [])}",
+        f"- Lyric repeats detected: {len(lyric_repeats)}",
+        f"- Repeat preview: {lyric_repeat_preview}",
         "",
         "Parsed Layout Summary",
         f"- Models: {parsed_layout.get('model_count', 0)}",
@@ -8380,6 +9101,8 @@ class TimelineEntry:
     priority: int
     xml_layer: ET.Element
     xml_effect: ET.Element
+    source_label: str = ""
+    minimum_duration_ms: int | None = None
 
 
 class EffectTimeline:
@@ -8730,7 +9453,8 @@ def allowed_requested_effects_for_target(
     tuning: RuntimeTuning,
 ) -> set[str]:
     ac_allowed = {"on", "ramp", "strobe", "twinkle", "shimmer"}
-    if tuning.ac_lights_only:
+    if tuning.ac_lights_only or (model is not None and
+                                (model.is_single_color() or not model.is_rgb_capable())):
         return ac_allowed
 
     semantic = base.normalize_name(model.type) if model is not None else ""
@@ -8807,6 +9531,10 @@ def pick_runtime_effect(
     workspace_history: WorkspaceHistoryProfile | None,
     fallback: str,
 ) -> str:
+    # Mixed layouts need per-target AC safety even when global AC-only is off.
+    ac_target = tuning.ac_lights_only or (parsed_model is not None and
+                                        (parsed_model.is_single_color() or
+                                         not parsed_model.is_rgb_capable()))
     selected = requested
     prefer_requested = (requested or "").strip().lower() not in {"", "on", "ramp"}
     if requested.strip().lower() in {"on", "ramp"}:
@@ -8833,6 +9561,20 @@ def pick_runtime_effect(
         tuning=tuning,
     )
     history_effects = (workspace_history.family_effects.get(family_key, []) if workspace_history else []) or []
+    # Workspace-learned effects must pass the same model compatibility gate as
+    # explicitly requested effects. A family's historical choice may belong to
+    # a different physical model type or a submodel with fewer capabilities.
+    history_effects = [
+        name for name in history_effects
+        if requested_effect_supported_for_target(
+            requested=name,
+            layer=layer,
+            family=family_key,
+            model=parsed_model,
+            tuning=tuning,
+            catalog=catalog,
+        )
+    ]
     normalized_requested = xfb.normalize_effect_name(requested, catalog) or requested
     choice_pool: list[str] = []
     if prefer_requested and requested_effect_supported_for_target(
@@ -8844,15 +9586,30 @@ def pick_runtime_effect(
         catalog=catalog,
     ):
         choice_pool.append(normalized_requested)
+    # Existing --ac-lights-only must also fence workspace-learned effects:
+    # the normal candidate list was AC-safe, but memory suggestions weren't.
+    ac_effect_names = {"on", "ramp", "strobe", "twinkle", "shimmer"}
+    if ac_target:
+        history_effects = [
+            name for name in history_effects
+            if name.strip().lower() in ac_effect_names
+        ]
     choice_pool.extend(history_effects)
     choice_pool.extend(candidates)
     choice_pool.append(selected)
-    selected = choose_first(choice_pool, selected)
+    if ac_target:
+        choice_pool = [
+            name for name in choice_pool
+            if name.strip().lower() in ac_effect_names
+        ]
+    selected = choose_first(choice_pool, "On" if ac_target else selected)
     selected = xfb.normalize_effect_name(selected, catalog) or fallback
+    if ac_target and selected.strip().lower() not in ac_effect_names:
+        return "On"
     if tuning.strict_xlights_effects:
         valid = {name.lower() for name in xfb.catalog_effect_names(catalog)}
         if valid and selected.lower() not in valid:
-            return fallback
+            return "On" if ac_target else fallback
     return selected
 
 
@@ -8966,15 +9723,17 @@ def validate_sequence_timelines(
             entries.sort(key=lambda item: (item.start, item.end))
             prev_end = -10**9
             for entry in list(entries):
+                entry_minimum = getattr(entry, "minimum_duration_ms", None)
+                minimum = min_len if entry_minimum is None else max(1, int(entry_minimum))
                 length = entry.end - entry.start
-                if length < min_len:
+                if length < minimum:
                     timeline.remove_entry(layer_name, entry)
                     fixes += 1
                     issues.append(f"{model_name}:{layer_name} removed sub-minimum duration effect")
                     continue
                 if entry.start < prev_end:
                     new_start = prev_end
-                    if entry.end - new_start < min_len:
+                    if entry.end - new_start < minimum:
                         timeline.remove_entry(layer_name, entry)
                         fixes += 1
                         issues.append(f"{model_name}:{layer_name} removed overlap that could not be trimmed")
@@ -9049,8 +9808,11 @@ def apply_spatial_chase(
     style: VariantStyle,
     pools: list[SequentialPool],
     parts: list[SongPart],
+    audio,
     beat_ms: list[int],
     kicks: list[int],
+    snares: list[int],
+    hats: list[int],
     add_model,
     ramp_ok: bool,
     ramp_tpl: base.EffectTemplate,
@@ -9059,6 +9821,7 @@ def apply_spatial_chase(
     names: list[str],
     rng: random.Random,
     log_fn,
+    spatial_scene_model: spatial.SpatialScene | None = None,
 ) -> tuple[list[tuple[str, int, int]], int]:
     """Spatially-aware chase generator that avoids full-yard blast behavior."""
     awareness = base.clamp(float(tuning.spatial_awareness), 0.0, 1.0)
@@ -9069,7 +9832,13 @@ def apply_spatial_chase(
         log_fn("Spatial chase skipped: layout file missing.")
         return ([], 0)
 
-    coords = ai.parse_layout_coordinates(tuning.layout_file, names)
+    scene = spatial_scene_model
+    if scene is None:
+        try:
+            scene = spatial.load_scene(tuning.layout_file)
+        except Exception:
+            scene = None
+    coords = scene.projected_coordinate_map(names) if scene is not None else ai.parse_layout_coordinates(tuning.layout_file, names)
     if len(coords) < 3:
         log_fn("Spatial chase skipped: not enough coordinate-mapped models.")
         return ([], 0)
@@ -9094,7 +9863,15 @@ def apply_spatial_chase(
     if len(dedup) < 3:
         return ([], 0)
 
-    path = ai.ordered_spatial_path(dedup, coords, chase_style, rng)
+    if scene is not None:
+        path = spatial.order_names_for_family(
+            scene,
+            dedup,
+            "trajectory_travel",
+            path_style=chase_style,
+        )
+    else:
+        path = ai.ordered_spatial_path(dedup, coords, chase_style, rng)
     if len(path) < 3:
         return ([], 0)
     log_fn(f"Spatial chase enabled: style={chase_style}, awareness={awareness:.2f}, path_models={len(path)}")
@@ -9102,6 +9879,32 @@ def apply_spatial_chase(
     anchors = base.compress_times_ms(sorted(set(kicks + beat_ms[::2])), max(130, base.scaled_gap(120)))
     if not anchors:
         return ([], 0)
+
+    def _pitch_hz_at(ms_value: int) -> float:
+        try:
+            hz = float(base.nearest(audio.times_s, audio.pitch_hz, ms_value / 1000.0))
+        except Exception:
+            return 0.0
+        if not np.isfinite(hz) or hz <= 0.0:
+            return 0.0
+        return hz
+
+    route_candidates: list[list[str]] = []
+    route_categories = ("arch", "line", "canes_combo", "gt", "mega", "matrix", "stars", "snowflakes")
+    for category in route_categories:
+        for pool in pools:
+            if pool.category != category:
+                continue
+            route = [name for name in pool.models if name in coords]
+            if len(route) < 3:
+                continue
+            if scene is not None:
+                route_path = spatial.order_names_for_family(scene, route, "wave_propagation", path_style="left_to_right")
+            else:
+                route_path = ai.ordered_spatial_path(route, coords, "left_to_right", rng)
+            if len(route_path) >= 3:
+                route_candidates.append(route_path)
+    route_cursor = 0
 
     spans: list[tuple[str, int, int]] = []
     placed = 0
@@ -9117,14 +9920,25 @@ def apply_spatial_chase(
             continue
         if part in {"INTRO", "OUTRO"} and rng.random() > 0.14:
             continue
+        hz_now = _pitch_hz_at(t_ms)
+        hz_next = _pitch_hz_at(anchors[min(len(anchors) - 1, i + 1)]) if i + 1 < len(anchors) else _pitch_hz_at(t_ms + 160)
+        pitch_delta = hz_next - hz_now if hz_now > 0.0 and hz_next > 0.0 else 0.0
+        descending = pitch_delta < -18.0
+        ascending = pitch_delta > 18.0
+        directional_path = list(path)
+        if descending:
+            directional_path.reverse()
         width = min(len(path), width_cap, base_width + (1 if part in {"PRECHORUS", "CHORUS", "BRIDGE"} else 0))
         start_idx = (i * max(1, int(1 + awareness * 3))) % len(path)
         if chase_style == "random_walk":
-            start_idx = rng.randrange(len(path))
+            if ascending or descending:
+                start_idx = 0 if ascending else max(0, len(directional_path) - width)
+            else:
+                start_idx = rng.randrange(len(path))
         chase_end = t_ms
         for step in range(width):
-            idx = (start_idx + step) % len(path)
-            model = path[idx]
+            idx = (start_idx + step) % len(directional_path)
+            model = directional_path[idx]
             st = t_ms + step * step_gap
             en = st + dur + int(step * 6 * awareness)
             add_model(
@@ -9144,7 +9958,66 @@ def apply_spatial_chase(
             )
             chase_end = max(chase_end, en)
             placed += 1
-        spans.append((f"{chase_style}:{path[start_idx]}", t_ms, chase_end))
+        spans.append((f"{chase_style}:{directional_path[start_idx]}", t_ms, chase_end))
+
+        # Controlled within-group pitch hops.
+        allow_hops = part in {"PRECHORUS", "CHORUS", "BRIDGE"} or (i % 4) == 0
+        if allow_hops and route_candidates and rng.random() <= (0.22 + awareness * 0.30):
+            route = route_candidates[route_cursor % len(route_candidates)]
+            route_cursor += 1
+            hop_route = list(reversed(route)) if descending else route
+            hop_steps = min(len(hop_route), 3 + int(round(awareness * 3.0)))
+            hop_gap = max(16, int(round(28 - awareness * 10.0)))
+            hop_dur = max(55, int(round(96 - awareness * 18.0)))
+            hop_start_idx = (i * 3) % len(hop_route)
+            hop_end = t_ms
+            for step in range(hop_steps):
+                model = hop_route[(hop_start_idx + step) % len(hop_route)]
+                st = t_ms + 20 + step * hop_gap
+                en = st + hop_dur
+                add_model(
+                    model,
+                    st,
+                    en,
+                    "spatial_pitch_hop",
+                    eff="Single Strand" if (step % 2) == 0 else "Wave",
+                    stem="drums",
+                )
+                placed += 1
+                hop_end = max(hop_end, en)
+            spans.append((f"pitch_hop:{hop_route[hop_start_idx]}", t_ms + 20, hop_end))
+
+        # Sparse rapidfire bursts around snare/hat activity.
+        near_snare = ai.nearest_mark_distance_ms(t_ms, snares)
+        near_hat = ai.nearest_mark_distance_ms(t_ms, hats)
+        rapidfire_gate = (
+            part in {"CHORUS", "BRIDGE"}
+            and (i % 9) == 0
+            and ((near_snare is not None and near_snare <= 120) or (near_hat is not None and near_hat <= 90))
+        )
+        if rapidfire_gate and route_candidates:
+            route = route_candidates[(route_cursor + i) % len(route_candidates)]
+            burst_route = list(reversed(route)) if descending else route
+            burst_start = (i * 5) % len(burst_route)
+            burst_count = min(6, len(burst_route))
+            burst_gap = 11
+            burst_dur = 55
+            burst_end = t_ms
+            for idx in range(burst_count):
+                model = burst_route[(burst_start + idx) % len(burst_route)]
+                st = t_ms + idx * burst_gap
+                en = st + burst_dur
+                add_model(
+                    model,
+                    st,
+                    en,
+                    "spatial_rapidfire",
+                    eff="Strobe" if (idx % 3) == 2 else "On",
+                    stem="drums",
+                )
+                placed += 1
+                burst_end = max(burst_end, en)
+            spans.append((f"rapidfire:{burst_route[burst_start]}", t_ms, burst_end))
     return spans, placed
 
 
@@ -9457,6 +10330,16 @@ def build_all_models_all_effects_sequence(
         if palette_pool:
             palette = palette_pool[(idx + rng.randrange(len(palette_pool))) % len(palette_pool)]
             tpl = base.EffectTemplate(settings=tpl.settings, palette=palette)
+        palette = palette_for_output(
+            tpl.palette,
+            color_palette_table(xsq.root),
+            section=("VERSE", "CHORUS", "BRIDGE", "OUTRO")[idx % 4],
+            effect_index=idx,
+            effect_name=effect_name,
+            root=xsq.root,
+        )
+        if palette != tpl.palette:
+            tpl = base.EffectTemplate(settings=tpl.settings, palette=palette)
         base.add_effect(layers[model], st, en, effect_name, tpl)
         cursor_by_model[model] = en + 15
         touched_models.add(model)
@@ -9468,7 +10351,16 @@ def build_all_models_all_effects_sequence(
             continue
         st = cursor_by_model[model]
         en = st + max(slot_ms, 120)
-        tpl = base.EffectTemplate(settings=xsq.on_tpl.settings, palette=palette_pool[idx % len(palette_pool)] if palette_pool else xsq.on_tpl.palette)
+        fallback_palette = palette_pool[idx % len(palette_pool)] if palette_pool else xsq.on_tpl.palette
+        fallback_palette = palette_for_output(
+            fallback_palette,
+            color_palette_table(xsq.root),
+            section="VERSE",
+            effect_index=idx,
+            effect_name="On",
+            root=xsq.root,
+        )
+        tpl = base.EffectTemplate(settings=xsq.on_tpl.settings, palette=fallback_palette)
         base.add_effect(layers[model], st, en, "On", tpl)
         effect_track.append((f"{model}:On", st, en))
         max_end = max(max_end, en)
@@ -9477,6 +10369,9 @@ def build_all_models_all_effects_sequence(
     if effect_track:
         base.write_timing_track(xsq.root, f"AUTO All Effects {style.version}", effect_track[:2000], active=False)
     base.write_timing_track(xsq.root, f"AUTO All Models {style.version}", all_models_track, active=False)
+
+    power_payload = load_power_metadata_payload(tuning.power_metadata_file)
+    power_payload["enforce"] = bool(tuning.fail_on_power_risk)
 
     payload = {
         "version": style.version,
@@ -9488,7 +10383,9 @@ def build_all_models_all_effects_sequence(
         "effects_count": len(effect_names),
         "effects_used": effect_names,
         "ac_lights_only": bool(tuning.ac_lights_only),
+        "power": power_payload,
     }
+    validate_power_report_payload(power_payload)
     write_report(report_path(out_path), payload)
     base.normalize_display_views(xsq.root, force=True)
     if active_layout_file and active_layout_file.exists():
@@ -9498,6 +10395,13 @@ def build_all_models_all_effects_sequence(
         base.indent_xml(xsq.root)
     except Exception:
         pass
+    if active_layout_file and active_layout_file.exists():
+        row_check = base.validate_xsq_layout_rows(xsq, active_layout_file)
+        if not row_check["passed"]:
+            raise RuntimeError("XSQ is missing editable model rows: " + ", ".join(row_check["missing_rows"]))
+        log(f"Editable model rows validated: {row_check['actual_mapped_rows']}/{row_check['expected_rows']}")
+    from xlights.xml_io import materialize_native_effect_tables
+    materialize_native_effect_tables(xsq.root)
     xsq.tree.write(out_path, encoding="utf-8", xml_declaration=True)
     return out_path
 
@@ -9509,8 +10413,12 @@ def run_variant(
     out_path: Path,
     profile: base.UserProfile,
     tuning: RuntimeTuning | None = None,
+    analysis_cache=None,
 ) -> dict[str, object]:
     tuning = tuning or RuntimeTuning()
+    if analysis_cache is not None:
+        analysis_cache.validate_source(audio_path)
+        analysis_cache.validate_configuration((bool(tuning.use_moises), tuning.moises_api_key or ""))
     style = apply_runtime_style(style, tuning)
     rng = random.Random(base.SEED + base.stable_name_seed(style.version + audio_path.stem.lower()))
     auto_layer_name = f"AUTO_DreamSequenceWeaver_{style.version.replace('.', '_')}"
@@ -9540,9 +10448,11 @@ def run_variant(
 
     names = sorted(xsq.elements.keys())
     parsed_layout: xmp.ParsedLayout | None = None
+    spatial_scene_model: spatial.SpatialScene | None = None
     if active_layout_file and active_layout_file.exists():
         try:
             parsed_layout = xmp.parse_layout(active_layout_file)
+            spatial_scene_model = spatial.build_scene(parsed_layout)
             parsed_types: dict[str, int] = {}
             for model in parsed_layout.models.values():
                 parsed_types[model.type] = parsed_types.get(model.type, 0) + 1
@@ -9553,9 +10463,17 @@ def run_variant(
                 f"models={len(parsed_layout.models)}, groups={len(parsed_layout.groups)}, "
                 f"pixel_models={pixel_models}" + (f", types={type_summary}" if type_summary else "")
             )
+            log(
+                "Spatial scene: "
+                f"capability={spatial_scene_model.capability}, "
+                f"depth_span={spatial_scene_model.capability_report.depth_span:.1f}, "
+                f"layers={spatial_scene_model.capability_report.depth_layer_count}, "
+                f"layered_ratio={spatial_scene_model.capability_report.layered_model_ratio:.2f}"
+            )
         except Exception as exc:
             log(f"Layout parser unavailable, falling back to legacy discovery: {exc}")
             parsed_layout = None
+            spatial_scene_model = None
     layout = enrich_layout_with_parsed(base.discover_layout(names), names, parsed_layout)
     pools = discover_sequential_pools(names, layout, parsed_layout)
     layout_updates, pool_updates, lane_override = apply_model_overrides(
@@ -9659,14 +10577,9 @@ def run_variant(
         log(f"Removed startup blip effects: {removed_blips}")
     log(f"Layering mode: {layering_mode}")
 
-    layers = {
-        nm: {
-            layer_key: base.ensure_layer(el, layer_name)
-            for layer_key, layer_name in auto_layer_names.items()
-        }
-        for nm, el in xsq.elements.items()
-    }
-    timelines = {nm: EffectTimeline() for nm in layers}
+    placeable_models = set(xsq.elements)
+    layers: dict[str, dict[str, ET.Element]] = {}
+    timelines = {nm: EffectTimeline() for nm in placeable_models}
     cooldowns = base.Cooldowns()
     stats = base.PlacementStats()
     total = 0
@@ -9688,7 +10601,7 @@ def run_variant(
     for pool in pools:
         for model in pool.models:
             model_category_map[model] = pool.category
-    neighbor_graph = build_neighbor_graph(parsed_layout, available_names=list(layers.keys())) if parsed_layout is not None else None
+    neighbor_graph = build_neighbor_graph(parsed_layout, available_names=list(placeable_models)) if parsed_layout is not None else None
     if neighbor_graph is not None and neighbor_graph.routes:
         log(
             "Spatial neighbor graph: "
@@ -9696,9 +10609,11 @@ def run_variant(
         )
 
     log("[2/8] Analyzing audio and polyphony")
-    audio = base.analyze(audio_path)
+    audio = analysis_cache.get("audio", lambda: base.analyze(audio_path)) if analysis_cache else base.analyze(audio_path)
+    from xlights.xml_io import set_sequence_duration
+    set_sequence_duration(xsq.root, float(audio.dur_s))
     song_length_ms = max(1000, int(audio.dur_s * 1000.0))
-    harmonic = analyze_harmonic(audio)
+    harmonic = analysis_cache.get("harmonic", lambda: analyze_harmonic(audio)) if analysis_cache else analyze_harmonic(audio)
     sections = base.detect_sections(audio)
     parts = infer_song_parts(sections)
     if parts:
@@ -9747,13 +10662,15 @@ def run_variant(
         [base.ms(t) for t in base.peak_times(audio.times_s, audio.bass01, 0.16, 8)],
         base.scaled_gap(80),
     )
-    stem_analysis = ai.build_stem_analysis(
-        audio_path=audio_path,
-        use_moises=bool(tuning.use_moises),
-        api_key=(tuning.moises_api_key or ""),
-        cache_dir=Path("RenderCache") / "stems",
-        log_fn=log,
-    )
+    def analyze_stems():
+        return ai.build_stem_analysis(
+            audio_path=audio_path,
+            use_moises=bool(tuning.use_moises),
+            api_key=(tuning.moises_api_key or ""),
+            cache_dir=Path("RenderCache") / "stems",
+            log_fn=log,
+        )
+    stem_analysis = analysis_cache.get("stems", analyze_stems) if analysis_cache else analyze_stems()
     if stem_analysis.bass_peaks_ms:
         bass_peaks = base.compress_times_ms(stem_analysis.bass_peaks_ms, base.scaled_gap(75))
     if stem_analysis.vocal_peaks_ms:
@@ -9765,7 +10682,7 @@ def run_variant(
     if stem_analysis.drum_hats_ms:
         hats = base.compress_times_ms(stem_analysis.drum_hats_ms, base.scaled_gap(22))
     energy_peaks, build_lifts, releases = derive_dynamic_marks(audio)
-    multiband = derive_multiband_analysis(audio)
+    multiband = analysis_cache.get("multiband", lambda: derive_multiband_analysis(audio), copy_result=True) if analysis_cache else derive_multiband_analysis(audio)
     multiband.section_profiles = derive_section_mir_profiles(
         parts=parts,
         audio=audio,
@@ -9773,6 +10690,26 @@ def run_variant(
         onset_ms=onset_ms,
         beat_ms=beat_ms,
         vocal_peaks=vocal_peaks,
+    )
+    audio_reactive_beat_timeline = build_audio_reactive_beat_timeline(
+        audio=audio,
+        beat_ms=beat_ms,
+        onset_ms=onset_ms,
+        bar_ms=bar_ms,
+    )
+    audio_reactive_routes = audio_trigger_routes.routes_for_profile(tuning.audio_reactive_profile)
+    audio_reactive_actions = audio_trigger_routes.build_audio_reactive_actions(
+        audio_reactive_beat_timeline,
+        routes=audio_reactive_routes,
+    )
+    audio_reactive_actions = audio_trigger_routes.rebalance_flash_pressure(
+        audio_reactive_actions,
+        profile=tuning.audio_reactive_profile,
+        duration_s=float(audio.dur_s),
+    )
+    audio_reactive_summary = audio_trigger_routes.build_audio_reactive_summary(
+        audio_reactive_actions,
+        routes=audio_reactive_routes,
     )
     if tuning.matrix_intelligence:
         matrix_intelligence_payload: dict[str, object] = matrix_planner.build_matrix_intelligence_plan(
@@ -9880,15 +10817,53 @@ def run_variant(
         return (beat_ms or onset_ms), (base_shift if layer_key == "accent" else base_shift + 15)
 
     lyric_events: list[ai.LyricEvent] = []
-    if tuning.sync_lyrics_heads or bool(matrix_intelligence_payload.get("matrix_available", False)):
+    lyric_interpreter_payload: dict[str, object] = {
+        "enabled": False,
+        "overall_mood": str(getattr(multiband, "mood_hint", "neutral") or "neutral"),
+        "trigger_hits": [],
+        "trigger_counts": {},
+        "repeated_phrases": [],
+        "token_count": 0,
+        "line_count": 0,
+        "mood_signals": {
+            "positive": 0,
+            "negative": 0,
+            "high_energy": 0,
+            "calm": 0,
+            "energy_score": 0,
+            "sentiment_score": 0,
+        },
+    }
+    vocal_stem = stem_analysis.stems.get("vocals")
+    neural_stems = stem_analysis.source in {"demucs", "moises"}
+    if neural_stems and vocal_stem is None:
+        raise ai.NeuralStemRequired("Whisper requires the Demucs vocal stem.")
+    if neural_stems and vocal_stem is not None:
         lyric_events = ai.extract_lyrics_events(
-            audio_path=audio_path,
-            use_moises=bool(tuning.use_moises),
+            audio_path=vocal_stem,
+            use_moises=False,
             api_key=tuning.moises_api_key,
             log_fn=log,
+            required=True,
+            cache_dir=Path("RenderCache") / "stems",
+            source_sha256=stem_analysis.source_sha256,
         )
+        log(f"Lyric transcript label: CANDIDATE events={len(lyric_events)}")
+    else:
+        log("Lyrics: skipped. This run is not using a Demucs vocal stem, so Whisper is not claimed.")
+    if lyric_events or tuning.sync_lyrics_heads or bool(matrix_intelligence_payload.get("matrix_available", False)):
         if lyric_events:
             log(f"Lyric events detected: {len(lyric_events)}")
+            lyric_interpreter_payload = lyric_interpreter.interpret_lyric_events(
+                lyric_events,
+                audio_mood_hint=str(getattr(multiband, "mood_hint", "neutral") or "neutral"),
+            )
+            log(
+                "Lyric interpreter: "
+                f"mood={lyric_interpreter_payload.get('overall_mood', 'neutral')}, "
+                f"triggers={len(lyric_interpreter_payload.get('trigger_hits', []) or [])}, "
+                f"repeats={len(lyric_interpreter_payload.get('repeated_phrases', []) or [])}"
+            )
         elif tuning.sync_lyrics_heads:
             log("Lyric sync requested but no lyric events were detected.")
 
@@ -9929,38 +10904,63 @@ def run_variant(
             "layout_mapping": {},
             "debug": {"event_count": 0, "trajectory_count": 0, "lyric_count": len(lyric_events)},
         }
-    try:
-        snowman_band_payload = snowman_band_engine.build_snowman_band_plan(
-            parsed_layout=parsed_layout,
-            parts=parts,
-            lyric_events=lyric_events,
-            note_events=note_events,
-            beat_ms=beat_ms,
-            kicks=kicks,
-            snares=snares,
-            hats=hats,
-            bass_peaks=bass_peaks,
-            vocal_peaks=vocal_peaks,
-            build_lifts=build_lifts,
-            releases=releases,
-            chronoflow_payload=chronoflow_payload,
-            multiband=multiband,
-            enable_lyrics=bool(tuning.sync_lyrics_heads),
-        )
-    except Exception as exc:
-        log(f"[WARN] Snowman band planning skipped: {exc!r}")
-        snowman_band_payload = {
-            "enabled": False,
-            "face_routing": {},
-            "performers": {},
-            "kit": {"components": []},
-            "layout_mapping": {},
-            "visualizer_overlay": {"lyrics_enabled": False, "soundtunnel_lyrics": []},
-            "cues": {},
-            "debug": {"total_cue_count": 0, "lyric_cues": 0},
-        }
+    band_sync_payload, snowman_band_payload = band_planning.build_band_plans(
+        parsed_layout=parsed_layout,
+        parts=parts,
+        lyric_events=lyric_events,
+        note_events=note_events,
+        beat_ms=beat_ms,
+        onset_ms=onset_ms,
+        kicks=kicks,
+        snares=snares,
+        hats=hats,
+        bass_peaks=bass_peaks,
+        vocal_peaks=vocal_peaks,
+        build_lifts=build_lifts,
+        releases=releases,
+        song_length_ms=song_length_ms,
+        chronoflow_payload=chronoflow_payload,
+        multiband=multiband,
+        enable_lyrics=bool(tuning.sync_lyrics_heads),
+        background_vocal_events=stem_analysis.background_vocal_events or [],
+        drum_event_streams=stem_analysis.drum_event_streams or {},
+        require_keyboard_source_ownership=tuning.require_keyboard_source_ownership,
+        keyboard_ownership_threshold=tuning.keyboard_ownership_threshold,
+        log_fn=log,
+    )
     chronoflow_track = chronoflow_engine.build_timing_track(chronoflow_payload, limit=1400)
     snowman_band_track = snowman_band_engine.build_timing_track(snowman_band_payload, limit=1800)
+    try:
+        piano_effect_config = piano_effect_engine.PianoEffectConfig(
+            mode="true_piano" if style.keyboard_overlay else "bars",
+            note_range_start=21,
+            note_range_end=108,
+            color_mode="pitch_class",
+            projection_mode="literal_keyboard" if style.keyboard_overlay else "abstract_note_grid",
+        )
+        piano_effect_events = piano_effect_engine.load_note_events(
+            helix_note_events=note_events,
+            note_range_start=piano_effect_config.note_range_start,
+            note_range_end=piano_effect_config.note_range_end,
+        )
+        piano_effect_payload = piano_effect_engine.build_piano_effect_plan(
+            piano_effect_events,
+            piano_effect_config,
+            frame_times=[event.start for event in piano_effect_events[:160]],
+            target_models=list(getattr(parsed_layout, "models", {}).values())[:80] if parsed_layout is not None else [],
+        )
+    except Exception as exc:
+        log(f"[WARN] Piano effect intelligence skipped: {exc!r}")
+        piano_effect_payload = {
+            "schema": "helix.piano_effect.v1",
+            "enabled": False,
+            "note_events": [],
+            "frames": [],
+            "debug": {"event_count": 0},
+        }
+
+    from core.native_face_instructions import exclusive_face_targets
+    phoneme_owned_targets = exclusive_face_targets(parsed_layout)
 
     def reject_effect(
         nm: str,
@@ -9992,10 +10992,18 @@ def run_variant(
         effect_name: str,
         template_to_use: base.EffectTemplate,
         stem_priority: int,
+        source_label: str = "",
+        minimum_duration_ms: int | None = None,
+        native_phoneme: bool = False,
     ) -> bool:
         nonlocal total
+        if nm in phoneme_owned_targets and not native_phoneme:
+            reject_effect(nm, start_ms, end_ms, effect_name, layer_key,
+                          "native mouth channels are owned exclusively by validated phoneme cues")
+            return False
+        minimum = max(50, int(tuning.min_effect_ms)) if minimum_duration_ms is None else max(1, minimum_duration_ms)
         duration = end_ms - start_ms
-        if duration < max(50, int(tuning.min_effect_ms)):
+        if duration < minimum:
             reject_effect(nm, start_ms, end_ms, effect_name, layer_key, "duration below minimum threshold")
             return False
         if end_ms <= 0 or start_ms >= song_length_ms:
@@ -10003,7 +11011,7 @@ def run_variant(
             return False
         st_i = max(0, start_ms)
         en_i = min(song_length_ms, end_ms)
-        if en_i - st_i < max(50, int(tuning.min_effect_ms)):
+        if en_i - st_i < minimum:
             reject_effect(nm, st_i, en_i, effect_name, layer_key, "trimmed duration below minimum threshold")
             return False
         if layering_mode == "smart_layer":
@@ -10014,6 +11022,14 @@ def run_variant(
         timeline = timelines[nm]
         if timeline.would_exceed_layers(st_i, en_i, max(1, int(tuning.max_layers_per_prop))):
             reject_effect(nm, st_i, en_i, effect_name, layer_key, "max concurrent layers reached")
+            return False
+        physical_block = physical_placement_block(
+            physical_targets,
+            nm,
+            layer_occupied=lambda peer: peer in timelines and bool(timelines[peer].overlapping(layer_key, st_i, en_i)),
+        )
+        if physical_block:
+            reject_effect(nm, st_i, en_i, effect_name, layer_key, physical_block)
             return False
         overlapping_entries = timeline.overlapping(layer_key, st_i, en_i)
         if overlapping_entries:
@@ -10039,7 +11055,8 @@ def run_variant(
             reject_effect(nm, st_i, en_i, effect_name, layer_key, reason)
             return False
 
-        layer_el = layers[nm][layer_key]
+        layer_el = base.reserve_effect_layer(
+            layers, xsq.elements, nm, layer_key, auto_layer_names[layer_key], base.ensure_layer)
         xml_effect = base.add_effect(layer_el, st_i, en_i, effect_name, template_to_use)
         timeline.add(
             layer_key,
@@ -10050,6 +11067,8 @@ def run_variant(
                 priority=stem_priority,
                 xml_layer=layer_el,
                 xml_effect=xml_effect,
+                source_label=source_label,
+                minimum_duration_ms=minimum_duration_ms,
             ),
         )
         used_targets.add(nm)
@@ -10066,6 +11085,37 @@ def run_variant(
         total += 1
         return True
 
+    layout_has_piano = balance.layout_has_role(names, "piano")
+    layout_has_singer = balance.layout_has_role(names, "singer")
+    physical_targets = None
+    if active_layout_file and active_layout_file.exists():
+        try:
+            physical_targets = PhysicalTargets(active_layout_file)
+        except Exception as exc:
+            log(f"[WARN] Physical target index skipped: {exc!r}")
+    overlay_buckets: dict[int, int] = {}
+    flash_buckets: dict[int, int] = {}
+
+    def _section_budget_ok(st_ms: int, label: str) -> bool:
+        lane = balance.label_lane(label)
+        part = part_for_time(parts, st_ms)
+        if lane == "overlay":
+            bucket = int(st_ms) // 1000
+            return overlay_buckets.get(bucket, 0) < balance.overlay_cap_per_second(part)
+        if lane == "flash":
+            bucket = int(st_ms) // 2000
+            return flash_buckets.get(bucket, 0) < balance.flash_cap_per_window(part)
+        return True
+
+    def _section_budget_take(st_ms: int, label: str) -> None:
+        lane = balance.label_lane(label)
+        if lane == "overlay":
+            bucket = int(st_ms) // 1000
+            overlay_buckets[bucket] = overlay_buckets.get(bucket, 0) + 1
+        elif lane == "flash":
+            bucket = int(st_ms) // 2000
+            flash_buckets[bucket] = flash_buckets.get(bucket, 0) + 1
+
     def add_model(
         nm: str | None,
         st: int,
@@ -10076,15 +11126,25 @@ def run_variant(
         cd_key: str | None = None,
         cd_ms: int = 0,
         stem: str = "other",
-    ) -> None:
-        if nm is None or nm not in layers:
-            return
+    ) -> bool:
+        if nm is None or nm not in placeable_models:
+            return False
         st_i = int(st)
         en_i = int(max(st_i + 1, en))
+        lane = balance.label_lane(label)
+        if lane == "piano_overlay" and not balance.allows_piano_overlay(nm, layout_has_piano=layout_has_piano):
+            reject_effect(nm, st_i, en_i, eff, "balance", "piano overlay kept off non-piano models")
+            return False
+        if not balance.allows_vocal(nm, label, layout_has_singer=layout_has_singer):
+            reject_effect(nm, st_i, en_i, eff, "balance", "vocal face kept on singer or lyric surface")
+            return False
+        if lane in {"overlay", "flash"} and not _section_budget_ok(st_i, label):
+            reject_effect(nm, st_i, en_i, eff, "balance", f"{lane} over section budget")
+            return False
         min_dur = max(1, int(tuning.min_effect_ms))
         if cd_key and not cooldowns.allow(cd_key, st_i):
             reject_effect(nm, st_i, en_i, eff, "cooldown", f"cooldown active for key {cd_key}")
-            return
+            return False
         stem_key = stem if stem in priorities else "other"
         stem_priority = priorities.get(stem_key, priorities["other"])
         layer_key = stem_to_choreo_layer(stem_key, label)
@@ -10096,23 +11156,53 @@ def run_variant(
                 en_i = st_i + min_dur
         family_key = prop_family(nm, model_category_map.get(nm))
         parsed_model = parsed_layout.model_for(nm) if parsed_layout is not None else None
-        runtime_effect = pick_runtime_effect(
-            requested=eff,
-            layer=layer_key,
-            family=family_key,
-            parsed_model=parsed_model,
-            tuning=tuning,
-            catalog=xlights_catalog,
-            workspace_history=workspace_history,
-            fallback=eff if eff else "On",
-        )
-        fallback_tpl = xsq.ramp_tpl if runtime_effect.strip().lower() == "ramp" else xsq.on_tpl
-        template_to_use = resolve_effect_template(
-            effect_name=runtime_effect,
-            explicit_tpl=tpl,
-            template_library=template_library,
-            fallback_tpl=fallback_tpl,
-        )
+        if hardkor_mode:
+            request_key = str(eff or "On").strip().lower()
+            runtime_effect = "Ramp" if request_key == "ramp" else "On"
+            template_to_use = xsq.ramp_tpl if runtime_effect == "Ramp" else xsq.on_tpl
+        else:
+            runtime_effect = pick_runtime_effect(
+                requested=eff,
+                layer=layer_key,
+                family=family_key,
+                parsed_model=parsed_model,
+                tuning=tuning,
+                catalog=xlights_catalog,
+                workspace_history=workspace_history,
+                fallback=eff if eff else "On",
+            )
+            fallback_tpl = xsq.ramp_tpl if runtime_effect.strip().lower() == "ramp" else xsq.on_tpl
+            template_to_use = resolve_effect_template(
+                effect_name=runtime_effect,
+                explicit_tpl=tpl,
+                template_library=template_library,
+                fallback_tpl=fallback_tpl,
+            )
+            runtime_key = runtime_effect.strip().lower()
+            label_key = str(label or "").strip().lower()
+            preserve_long_on = any(
+                token in label_key
+                for token in (
+                    "drop_full",
+                    "coverage_footer",
+                    "lyric_text",
+                    "predrop",
+                    "build",
+                    "outro",
+                )
+            )
+            duration_cap_ms = 0
+            if runtime_key == "on" and not preserve_long_on:
+                if style.placement_mode in {"showcase_signature", "showcase_stems", "showcase_arc", "hierarchy_roles"}:
+                    duration_cap_ms = 240
+                elif style.placement_mode in {"mapped_showcase", "mapped_submodel", "primetime_director"}:
+                    duration_cap_ms = 280
+                else:
+                    duration_cap_ms = 360
+            elif runtime_key == "ramp" and style.placement_mode in {"showcase_signature", "showcase_stems", "showcase_arc", "hierarchy_roles"}:
+                duration_cap_ms = 420
+            if duration_cap_ms > 0 and (en_i - st_i) > duration_cap_ms:
+                en_i = st_i + duration_cap_ms
         palette_choice = pick_palette_for_effect(
             mode=tuning.palette_mode,
             template_palette=template_to_use.palette,
@@ -10120,6 +11210,14 @@ def run_variant(
             history_pool=workspace_history.palette_pool,
             rng=rng,
             effect_index=total,
+        )
+        palette_choice = palette_for_output(
+            palette_choice,
+            color_palette_table(xsq.root),
+            section=part_for_time(parts, st_i),
+            effect_index=total,
+            effect_name=runtime_effect,
+            root=xsq.root,
         )
         if palette_choice and palette_choice != template_to_use.palette:
             template_to_use = base.EffectTemplate(
@@ -10151,12 +11249,16 @@ def run_variant(
                     effect_name=runtime_effect,
                     template_to_use=template_to_use,
                     stem_priority=stem_priority,
+                    source_label=label,
                 ):
+                    if lane in {"overlay", "flash"}:
+                        _section_budget_take(st_i, label)
                     stats.bump(label)
                     if cd_key and cd_ms > 0:
                         cooldowns.block(cd_key, st_i, cd_ms)
-                    return
+                    return True
         reject_effect(nm, st_i, en_i, runtime_effect, layer_key, "placement skipped after conflict resolution attempts")
+        return False
 
     blackout_windows: list[tuple[int, int]] = []
     for part in parts:
@@ -10177,7 +11279,9 @@ def run_variant(
     sweep_track: list[tuple[str, int, int]] = []
     lua_track: list[tuple[str, int, int]] = []
     pixel_track: list[tuple[str, int, int]] = []
+    audio_reactive_track: list[tuple[str, int, int]] = []
     multiband_track: list[tuple[str, int, int]] = []
+    hardkor_track: list[tuple[str, int, int]] = []
     birdsong_track: list[tuple[str, int, int]] = []
     part_track: list[tuple[str, int, int]] = [(part.label, part.start_ms, part.end_ms) for part in parts]
     drop_track: list[tuple[str, int, int]] = []
@@ -10192,12 +11296,21 @@ def run_variant(
         timing_spans=[],
         reason="not_run",
     )
+    hardkor_result = hardkor_engine.HardKorResult(
+        enabled=False,
+        placements=0,
+        timing_spans=[],
+        group_counts={},
+        reason="not_run",
+    )
     coords: dict[str, tuple[float, float]] = {}
     reference_poly_xsq = resolve_reference_poly_xsq(template_xsq)
     reference_scale_midis = load_reference_scale_midis(reference_poly_xsq)
     if reference_poly_xsq is not None:
         log(f"Reference poly map: {reference_poly_xsq.name}")
-    if parsed_layout is not None:
+    if spatial_scene_model is not None:
+        coords = spatial_scene_model.projected_coordinate_map(names)
+    elif parsed_layout is not None:
         coords = parsed_layout.coordinate_map(names)
     elif tuning.layout_file and tuning.layout_file.exists():
         coords = ai.parse_layout_coordinates(tuning.layout_file, names)
@@ -10212,6 +11325,7 @@ def run_variant(
             rng,
             route_style=route_order_style,
             awareness=spatial_awareness,
+            scene=spatial_scene_model,
         ),
     )
     keyboard_lane = build_keyboard_lane_with_routes(pools, override=lane_override, preferred_routes=keyboard_routes)
@@ -10228,15 +11342,16 @@ def run_variant(
     drums_priority_gain = 0.80 + (priorities["drums"] / stem_max) * 0.45
     vocals_priority_gain = 0.80 + (priorities["vocals"] / stem_max) * 0.45
     other_priority_gain = 0.80 + (priorities["other"] / stem_max) * 0.45
+    hardkor_mode = bool(tuning.hardkor_enabled)
     structured_mode = style.family in {"v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23"}
-    focused_mode = style.family in {"v14", "v16", "v19", "v22", "v23", "v25", "v26", "v27"} or style.placement_mode in {"xtreme_essentials", "xtreme_submodel"}
-    premium_mode = style.family in {"v15", "v17", "v20", "v22", "v23", "v25", "v26", "v27"} or style.placement_mode == "xtreme_showcase"
+    focused_mode = style.family in {"v14", "v16", "v19", "v22", "v23", "v25", "v26", "v27"} or style.placement_mode in {"mapped_essentials", "mapped_submodel"}
+    premium_mode = style.family in {"v15", "v17", "v20", "v22", "v23", "v25", "v26", "v27"} or style.placement_mode == "mapped_showcase"
     if structured_mode:
         dynamic_random = min(dynamic_random, 0.12 if focused_mode else 0.18)
         global_flash_prob = min(global_flash_prob, 0.16 if focused_mode else 0.24)
 
     log("[4/8] Placing effects")
-    if ramp_ok:
+    if ramp_ok and not hardkor_mode:
         for part in parts:
             if part.label in {"PRECHORUS", "BRIDGE"}:
                 add_model(
@@ -10263,7 +11378,7 @@ def run_variant(
                 )
 
     bass_focus_pools = pools_by_category(pools, ("canes_combo", "north_canes", "south_canes", "gt", "mega", "line"))
-    if premium_mode:
+    if premium_mode and not hardkor_mode:
         for i, t_ms in enumerate(bass_peaks):
             part = part_for_time(parts, t_ms)
             dur = max(90, int(base.scaled_dur(220) * bass_priority_gain))
@@ -10330,7 +11445,34 @@ def run_variant(
             add_model(model, t_ms, t_ms + duration, "gt_bounce", stem="drums")
             gt_index += 1
 
-    if style.placement_mode == "zone_riff":
+    if hardkor_mode:
+        hardkor_result = hardkor_engine.place_hardkor_sequence(
+            names=names,
+            parsed_layout=parsed_layout,
+            parts=parts,
+            beat_ms=beat_ms,
+            bar_ms=bar_ms,
+            kicks=kicks,
+            snares=snares,
+            hats=hats,
+            bass_peaks=bass_peaks,
+            vocal_peaks=vocal_peaks,
+            build_lifts=build_lifts,
+            releases=releases,
+            add_model=add_model,
+            in_blackout=in_blackout,
+            ramp_ok=ramp_ok,
+            intensity=float(tuning.hardkor_intensity),
+        )
+        if hardkor_result.timing_spans:
+            hardkor_track.extend(hardkor_result.timing_spans)
+        if hardkor_result.enabled:
+            log(
+                "hardKor placements: "
+                f"{hardkor_result.placements} "
+                f"(groups={len(hardkor_result.group_counts)}, profile={tuning.hardkor_profile})"
+            )
+    elif style.placement_mode == "zone_riff":
         place_zone_riff(
             style=style,
             pools=pools,
@@ -10484,6 +11626,7 @@ def run_variant(
             in_blackout=in_blackout,
             piano_track=piano_track,
             sweep_track=sweep_track,
+            spatial_scene_model=spatial_scene_model,
         )
     elif style.placement_mode == "pulse_matrix":
         place_pulse_matrix(
@@ -10579,6 +11722,7 @@ def run_variant(
             in_blackout=in_blackout,
             piano_track=piano_track,
             sweep_track=sweep_track,
+            spatial_scene_model=spatial_scene_model,
         )
     elif style.placement_mode == "showcase_arc":
         place_showcase_arc(
@@ -10699,8 +11843,8 @@ def run_variant(
             in_blackout=in_blackout,
             keyboard_track=keyboard_track,
         )
-    elif style.placement_mode == "xtreme_essentials":
-        place_xtreme_essentials(
+    elif style.placement_mode == "mapped_essentials":
+        place_mapped_essentials(
             style=style,
             pools=pools,
             layout=layout,
@@ -10719,8 +11863,8 @@ def run_variant(
             piano_track=piano_track,
             sweep_track=sweep_track,
         )
-    elif style.placement_mode == "xtreme_submodel":
-        place_xtreme_submodel(
+    elif style.placement_mode == "mapped_submodel":
+        place_mapped_submodel(
             style=style,
             pools=pools,
             layout=layout,
@@ -10742,8 +11886,8 @@ def run_variant(
             piano_track=piano_track,
             sweep_track=sweep_track,
         )
-    elif style.placement_mode == "xtreme_showcase":
-        place_xtreme_showcase(
+    elif style.placement_mode == "mapped_showcase":
+        place_mapped_showcase(
             style=style,
             pools=pools,
             layout=layout,
@@ -10860,6 +12004,7 @@ def run_variant(
                 add_model=add_model,
                 in_blackout=in_blackout,
                 sweep_track=sweep_track,
+                spatial_scene_model=spatial_scene_model,
             )
 
     spatial_keyboard_mix = base.clamp((0.82 if focused_mode else max(0.62, keyboard_mix)) * other_priority_gain, 0.0, 2.0)
@@ -11028,14 +12173,56 @@ def run_variant(
         else:
             log("Lyric sync requested but no head/lyric props were discovered.")
 
+    snowman_sequence_face_track: list[tuple[str, int, int]] = []
+    snowman_sequence_instructions = list(
+        ((snowman_band_payload.get("xlights_translation", {}) or {}).get("sequence_effect_instructions", []) or [])
+    )
+    if snowman_sequence_instructions:
+        from core.native_face_instructions import face_template
+        from core.singing_face_discovery import detect_singing_faces
+        native_faces = detect_singing_faces(active_layout_file) if active_layout_file else []
+        placed_snowman_faces = 0
+        unmapped_snowman_faces = 0
+        for instruction in snowman_sequence_instructions:
+            target = str(instruction.get("target_model", "") or "")
+            if target not in placeable_models:
+                continue
+            st = max(0, int(instruction.get("start_ms", 0) or 0))
+            en = int(instruction.get("end_ms", st) or st)
+            label = str(instruction.get("label", "snowman_face_timing") or "snowman_face_timing")
+            template = face_template(instruction, native_faces, xsq.on_tpl.palette)
+            if template is None or tuning.ac_lights_only or hardkor_mode:
+                unmapped_snowman_faces += 1
+                reject_effect(target, st, en, "Faces", "accent", "native mouth definition unavailable or output mode incompatible")
+                continue
+            if attempt_place_effect(nm=target, layer_key="accent", start_ms=st, end_ms=en,
+                                    effect_name="Faces", template_to_use=template,
+                                    stem_priority=priorities.get("vocals", priorities["other"]), minimum_duration_ms=1,
+                                    native_phoneme=True):
+                placed_snowman_faces += 1
+                snowman_sequence_face_track.append(
+                    (
+                        str(instruction.get("timing_label", label) or label),
+                        st,
+                        en,
+                    )
+                )
+        if placed_snowman_faces:
+            log(f"Snowman sequence face effects placed: {placed_snowman_faces}")
+        if unmapped_snowman_faces:
+            log(f"Snowman face cues unresolved: {unmapped_snowman_faces}; no substitute body effects emitted")
+
     spatial_track: list[tuple[str, int, int]] = []
-    if not structured_mode:
+    if not hardkor_mode and not structured_mode:
         spatial_spans, spatial_count = apply_spatial_chase(
             style=style,
             pools=pools,
             parts=parts,
+            audio=audio,
             beat_ms=beat_ms,
             kicks=kicks,
+            snares=snares,
+            hats=hats,
             add_model=add_model,
             ramp_ok=ramp_ok,
             ramp_tpl=xsq.ramp_tpl,
@@ -11044,13 +12231,14 @@ def run_variant(
             names=names,
             rng=rng,
             log_fn=log,
+            spatial_scene_model=spatial_scene_model,
         )
         if spatial_spans:
             spatial_track.extend(spatial_spans)
         if spatial_count:
             log(f"Spatial chase placements added: {spatial_count}")
 
-    if premium_mode:
+    if not hardkor_mode and premium_mode:
         lua_spans, lua_count = apply_lua_style_macros(
             style=style,
             pools=pools,
@@ -11066,7 +12254,7 @@ def run_variant(
         if lua_count:
             log(f"Lua-style accent placements added: {lua_count}")
 
-    if tuning.pixel_reactive and style.family in {"v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27"}:
+    if (not hardkor_mode) and tuning.pixel_reactive and style.family in {"v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27"}:
         pixel_attempts = place_pixel_reactive_score(
             style=style,
             pools=pools,
@@ -11111,8 +12299,21 @@ def run_variant(
         )
         if multiband_attempts:
             log(f"Multi-band reactive overlays placed: {multiband_attempts}")
+        audio_reactive_attempts = place_audio_reactive_actions(
+            actions=audio_reactive_actions,
+            pools=pools,
+            pool_state=pool_state,
+            ramp_ok=ramp_ok,
+            ramp_tpl=xsq.ramp_tpl,
+            add_model=add_model,
+            in_blackout=in_blackout,
+            reactive_track=audio_reactive_track,
+            intensity=float(tuning.audio_reactive_intensity),
+        )
+        if audio_reactive_attempts:
+            log(f"Audio-reactive catalog placements attempted: {audio_reactive_attempts}")
 
-    if style.family in {"v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27"}:
+    if (not hardkor_mode) and style.family in {"v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27"}:
         neighbor_attempts = apply_neighbor_showcase_score(
             style=style,
             pools=pools,
@@ -11135,83 +12336,85 @@ def run_variant(
         if neighbor_attempts:
             log(f"Neighbor showcase placements added: {neighbor_attempts}")
 
-    birdsong_result = birdsong_engine.place_birdsong_engine(
-        audio=audio,
-        note_events=note_events,
-        hats=hats,
-        vocal_peaks=vocal_peaks,
-        pools=pools,
-        add_model=add_model,
-        in_blackout=in_blackout,
-        rng=rng,
-        enabled=bool(tuning.birdsong_enabled),
-        auto_enable=bool(tuning.birdsong_auto),
-        intensity=float(tuning.birdsong_intensity),
-        min_confidence=float(tuning.birdsong_min_confidence),
-        profile=str(tuning.birdsong_profile),
-    )
-    if birdsong_result.timing_spans:
-        birdsong_track.extend(birdsong_result.timing_spans)
-    if birdsong_result.enabled:
-        log(
-            "Birdsong engine placements: "
-            f"calls={birdsong_result.calls}, echos={birdsong_result.echos}, "
-            f"sweeps={birdsong_result.sweeps}, confidence={birdsong_result.confidence:.2f}, "
-            f"profile={birdsong_result.profile}"
+    if not hardkor_mode:
+        birdsong_result = birdsong_engine.place_birdsong_engine(
+            audio=audio,
+            note_events=note_events,
+            hats=hats,
+            vocal_peaks=vocal_peaks,
+            pools=pools,
+            add_model=add_model,
+            in_blackout=in_blackout,
+            rng=rng,
+            enabled=bool(tuning.birdsong_enabled),
+            auto_enable=bool(tuning.birdsong_auto),
+            intensity=float(tuning.birdsong_intensity),
+            min_confidence=float(tuning.birdsong_min_confidence),
+            profile=str(tuning.birdsong_profile),
         )
-    elif bool(tuning.birdsong_enabled) or bool(tuning.birdsong_auto):
-        log(
-            "Birdsong engine skipped: "
-            f"{birdsong_result.reason} (confidence={birdsong_result.confidence:.2f}, "
-            f"threshold={tuning.birdsong_min_confidence:.2f})"
-        )
-
-    for part in parts:
-        if part.label == "CHORUS":
-            drop_track.append(("Drop", part.start_ms, min(part.start_ms + 500, part.end_ms)))
-            drop_pool = choose_cycle_pool(
-                pools_by_category(pools, ("canes_combo", "arch", "line", "gt", "mega")),
-                pool_state,
-                "drop_focus",
+        if birdsong_result.timing_spans:
+            birdsong_track.extend(birdsong_result.timing_spans)
+        if birdsong_result.enabled:
+            log(
+                "Birdsong engine placements: "
+                f"calls={birdsong_result.calls}, echos={birdsong_result.echos}, "
+                f"sweeps={birdsong_result.sweeps}, confidence={birdsong_result.confidence:.2f}, "
+                f"profile={birdsong_result.profile}"
             )
-            if drop_pool and len(drop_pool.models) >= 2:
-                add_sweep(
-                    lambda nm, a, b, label: add_model(nm, a, b, label, stem="drums"),
-                    drop_pool,
-                    part.start_ms,
-                    min(part.end_ms, part.start_ms + max(220, base.scaled_dur(340))),
+        elif bool(tuning.birdsong_enabled) or bool(tuning.birdsong_auto):
+            log(
+                "Birdsong engine skipped: "
+                f"{birdsong_result.reason} (confidence={birdsong_result.confidence:.2f}, "
+                f"threshold={tuning.birdsong_min_confidence:.2f})"
+            )
+
+    if not hardkor_mode:
+        for part in parts:
+            if part.label == "CHORUS":
+                drop_track.append(("Drop", part.start_ms, min(part.start_ms + 500, part.end_ms)))
+                drop_pool = choose_cycle_pool(
+                    pools_by_category(pools, ("canes_combo", "arch", "line", "gt", "mega")),
+                    pool_state,
                     "drop_focus",
-                    max(95, style.sweep_hit_ms),
-                    reverse=bool((part.start_ms // 1000) % 2),
                 )
-            elif drop_pool and drop_pool.models:
-                add_model(drop_pool.models[0], part.start_ms, min(part.end_ms, part.start_ms + 280), "drop_focus", stem="drums")
-            if rng.random() < (0.85 * max(0.35, global_flash_prob)):
-                add_model(
-                    layout.all_white,
-                    part.start_ms,
-                    min(part.end_ms, part.start_ms + 220),
-                    "drop_flash",
-                    cd_key="white",
-                    cd_ms=80,
-                    stem="drums",
-                )
-            if rng.random() < (0.95 * max(0.45, global_flash_prob)):
-                add_model(
-                    layout.all_red,
-                    part.start_ms,
-                    min(part.end_ms, part.start_ms + 240),
-                    "drop_flash",
-                    cd_key="red",
-                    cd_ms=80,
-                    stem="bass",
-                )
+                if drop_pool and len(drop_pool.models) >= 2:
+                    add_sweep(
+                        lambda nm, a, b, label: add_model(nm, a, b, label, stem="drums"),
+                        drop_pool,
+                        part.start_ms,
+                        min(part.end_ms, part.start_ms + max(220, base.scaled_dur(340))),
+                        "drop_focus",
+                        max(95, style.sweep_hit_ms),
+                        reverse=bool((part.start_ms // 1000) % 2),
+                    )
+                elif drop_pool and drop_pool.models:
+                    add_model(drop_pool.models[0], part.start_ms, min(part.end_ms, part.start_ms + 280), "drop_focus", stem="drums")
+                if rng.random() < (0.85 * max(0.35, global_flash_prob)):
+                    add_model(
+                        layout.all_white,
+                        part.start_ms,
+                        min(part.end_ms, part.start_ms + 220),
+                        "drop_flash",
+                        cd_key="white",
+                        cd_ms=80,
+                        stem="drums",
+                    )
+                if rng.random() < (0.95 * max(0.45, global_flash_prob)):
+                    add_model(
+                        layout.all_red,
+                        part.start_ms,
+                        min(part.end_ms, part.start_ms + 240),
+                        "drop_flash",
+                        cd_key="red",
+                        cd_ms=80,
+                        stem="bass",
+                    )
 
     coverage_plan = None
     if parsed_layout is not None and style.family in {"v20", "v21", "v22", "v23"}:
         coverage_plan = collect_coverage_targets(
             parsed_layout=parsed_layout,
-            available_layer_names=list(layers.keys()),
+            available_layer_names=list(placeable_models),
             used_root_models=used_root_models,
             model_category_map=model_category_map,
             limit=48,
@@ -11265,7 +12468,11 @@ def run_variant(
             min_effect_ms=max(50, int(tuning.min_effect_ms)),
             used_root_models=used_root_models,
             neighbor_graph=neighbor_graph,
-            template_palette_pool=template_palette_pool,
+            template_palette_pool=[
+                palette
+                for palette in template_palette_pool
+                if palette and not palette_collapses_to_white(palette, color_palette_table(xsq.root))
+            ],
             vocal_peaks=vocal_peaks,
             bass_peaks=bass_peaks,
             drum_peaks=sorted(set(kicks + snares)),
@@ -11287,6 +12494,22 @@ def run_variant(
         auto_fix=False,
     )
     total = sum(len(entries) for timeline in timelines.values() for entries in timeline.layers.values())
+    show_direction_summary = youtube_show_scorer.build_show_direction_summary(
+        timelines=timelines,
+        parts=parts,
+        quiet_windows=list(multiband.quiet_windows) + blackout_windows,
+    )
+
+    # Reconcile against surviving XML-backed placements after polish and validation.
+    birdsong_final_counts: Counter[str] = Counter()
+    birdsong_final_track: list[tuple[str, int, int]] = []
+    for timeline in timelines.values():
+        for entries in timeline.layers.values():
+            for entry in entries:
+                if entry.source_label.startswith("birdsong_") and entry.xml_effect in entry.xml_layer:
+                    birdsong_final_counts[entry.source_label] += 1
+                    birdsong_final_track.append((entry.source_label.upper(), entry.start, entry.end))
+    birdsong_track = sorted(birdsong_final_track, key=lambda item: (item[1], item[2], item[0]))
 
     log("[5/8] Writing timing tracks and report")
     if tuning.auto_timing_tracks:
@@ -11323,12 +12546,18 @@ def run_variant(
         base.write_timing_track(xsq.root, f"AUTO Lua Macros {style.version}", lua_track, active=False)
     if pixel_track:
         base.write_timing_track(xsq.root, f"AUTO Pixel Score {style.version}", pixel_track[:2000], active=False)
+    if audio_reactive_track:
+        base.write_timing_track(xsq.root, f"AUTO Audio Reactive {style.version}", audio_reactive_track[:2000], active=False)
     if multiband_track:
         base.write_timing_track(xsq.root, f"AUTO MultiBand {style.version}", multiband_track[:2400], active=False)
+    if hardkor_track:
+        base.write_timing_track(xsq.root, f"AUTO hardKor {style.version}", hardkor_track[:2400], active=False)
     if chronoflow_track:
         base.write_timing_track(xsq.root, f"AUTO Chronoflow {style.version}", chronoflow_track[:1400], active=False)
     if snowman_band_track:
         base.write_timing_track(xsq.root, f"AUTO Snowman Band {style.version}", snowman_band_track[:1800], active=False)
+    if snowman_sequence_face_track:
+        base.write_timing_track(xsq.root, f"AUTO Snowman Faces {style.version}", snowman_sequence_face_track[:1800], active=False)
     if birdsong_track:
         base.write_timing_track(xsq.root, f"AUTO Birdsong {style.version}", birdsong_track[:2000], active=False)
     if spatial_track:
@@ -11352,6 +12581,8 @@ def run_variant(
             f"AUTO Sweeps {style.version}",
             f"AUTO Lua Macros {style.version}",
             f"AUTO Pixel Score {style.version}",
+            f"AUTO Audio Reactive {style.version}",
+            f"AUTO hardKor {style.version}",
             f"AUTO Chronoflow {style.version}",
             f"AUTO Birdsong {style.version}",
             f"AUTO Spatial Chase {style.version}",
@@ -11404,6 +12635,9 @@ def run_variant(
         available_family_counts = {key: value for key, value in sorted(available_counter.items(), key=lambda item: item[0])}
         used_family_counts = {key: value for key, value in sorted(used_counter.items(), key=lambda item: item[0])}
 
+    power_payload = load_power_metadata_payload(tuning.power_metadata_file)
+    power_payload["enforce"] = bool(tuning.fail_on_power_risk)
+
     payload = {
         "version": style.version,
         "title": style.title,
@@ -11442,6 +12676,8 @@ def run_variant(
             "chase_style": normalize_chase_style(tuning.chase_style),
             "strict_xlights_effects": bool(tuning.strict_xlights_effects),
             "pixel_reactive": bool(tuning.pixel_reactive),
+            "audio_reactive_profile": str(tuning.audio_reactive_profile),
+            "audio_reactive_intensity": round(float(tuning.audio_reactive_intensity), 3),
             "ac_lights_only": bool(tuning.ac_lights_only),
             "base_effect": str(tuning.base_effect),
             "motion_effect": str(tuning.motion_effect),
@@ -11451,6 +12687,8 @@ def run_variant(
             "workspace_history_enabled": bool(tuning.workspace_history_enabled),
             "workspace_history_limit": int(tuning.workspace_history_limit),
             "workspace_history_folder": str(tuning.workspace_history_folder) if tuning.workspace_history_folder else "",
+            "learning_memory_enabled": bool(tuning.learning_memory_enabled),
+            "learning_memory_file": str(tuning.learning_memory_file) if tuning.learning_memory_file else "",
             "matrix_intelligence": bool(tuning.matrix_intelligence),
             "video_file": str(tuning.video_file) if tuning.video_file else "",
             "blend_rules_file": str(tuning.blend_rules_file) if tuning.blend_rules_file else "",
@@ -11468,6 +12706,9 @@ def run_variant(
             "birdsong_intensity": float(tuning.birdsong_intensity),
             "birdsong_min_confidence": float(tuning.birdsong_min_confidence),
             "birdsong_profile": str(tuning.birdsong_profile),
+            "hardkor_enabled": bool(tuning.hardkor_enabled),
+            "hardkor_intensity": float(tuning.hardkor_intensity),
+            "hardkor_profile": str(tuning.hardkor_profile),
         },
         "xlights_catalog": {
             "effect_count": int(xlights_catalog.get("effect_count", 0)) if xlights_catalog else 0,
@@ -11504,10 +12745,22 @@ def run_variant(
                 for label, profile in multiband.section_profiles.items()
             },
         },
+        "audio_reactive": {
+            "enabled": bool((not hardkor_mode) and tuning.pixel_reactive),
+            "beat_timeline_count": len(audio_reactive_beat_timeline),
+            "action_count": len(audio_reactive_actions),
+            "timing_track_events": len(audio_reactive_track),
+            "profile": str(tuning.audio_reactive_profile),
+            "intensity": round(float(tuning.audio_reactive_intensity), 3),
+            "effect_counts": audio_reactive_summary.get("effect_counts", {}),
+            "routes": audio_reactive_summary.get("routes", []),
+            "catalog": audio_reactive_summary.get("catalog", []),
+        },
         "rhythm_intelligence": rhythm_intelligence_payload,
         "lyrics": {
             "count": len(lyric_events),
             "synced_track_events": len(lyric_track),
+            "interpreter": lyric_interpreter_payload,
         },
         "birdsong": {
             "enabled": bool(birdsong_result.enabled),
@@ -11518,7 +12771,9 @@ def run_variant(
             "sweeps": int(birdsong_result.sweeps),
             "species_counts": birdsong_result.species_counts,
             "reason": birdsong_result.reason,
-            "timing_track_events": len(birdsong_track),
+            "timing_track_events": min(2000, len(birdsong_track)),
+            "final_effect_counts": dict(birdsong_final_counts),
+            "final_effect_total": len(birdsong_track),
         },
         "template_profile": {
             "category_scores": template_profile.category_scores,
@@ -11573,6 +12828,7 @@ def run_variant(
         "pools": [{"name": pool.name, "category": pool.category, "count": len(pool.models)} for pool in pools],
         "keyboard_lane_count": len(keyboard_lane),
         "parts": [{"label": part.label, "start_ms": part.start_ms, "end_ms": part.end_ms} for part in parts],
+        "youtube_show_summary": show_direction_summary,
         "placements": stats.counts,
         "neighbor_flow": (
             {
@@ -11590,7 +12846,18 @@ def run_variant(
         },
         "matrix_intelligence": matrix_intelligence_payload,
         "chronoflow": chronoflow_payload,
+        "band_sync": band_sync_payload,
         "snowman_band": snowman_band_payload,
+        "event_provenance": event_provenance.summarize_note_provenance(note_events),
+        "piano_effect": piano_effect_payload,
+        "hardkor": {
+            "enabled": bool(hardkor_result.enabled),
+            "placements": int(hardkor_result.placements),
+            "group_counts": dict(hardkor_result.group_counts),
+            "timing_track_events": len(hardkor_track),
+            "reason": str(hardkor_result.reason),
+            "profile": str(tuning.hardkor_profile),
+        },
         "responsible_use": matrix_intelligence_payload.get("responsible_use", {}),
         "polish": polish_result.as_dict(),
         "shortlist": {
@@ -11606,6 +12873,7 @@ def run_variant(
             "rejected_effects_count": len(validation_rejections),
             "rejected_effects": validation_rejections[:500],
         },
+        "power": power_payload,
         "watermark": {
             "version": WATERMARK_POLICY_VERSION,
             "signature": watermark_signature,
@@ -11615,6 +12883,11 @@ def run_variant(
         },
     }
     payload["quality"] = compute_quality_score(payload)
+    payload["youtube_show_grade"] = youtube_show_scorer.score_youtube_show(payload)
+    memory_weights: dict[str, float] | None = None
+    if tuning.learning_memory_file is not None:
+        memory_weights = sequence_scoring.load_learning_memory(tuning.learning_memory_file).get("weights", {})
+    payload["self_improving_scoring"] = build_self_scoring_payload(payload, memory_weights)
     payload["vendor_bar"] = compute_vendor_bar_verdict(
         payload,
         enabled=bool(tuning.vendor_bar),
@@ -11640,6 +12913,9 @@ def run_variant(
     write_sequence_notes(notes_path(out_path), payload)
 
     log("[6/8] Writing sequence")
+    from xlights.xml_io import bound_media_effects
+    boundary_report = bound_media_effects(xsq.root, set_sequence_duration(xsq.root, float(audio.dur_s)))
+    log(f"Audio export boundaries: {boundary_report}")
     base.normalize_display_views(xsq.root, force=True)
     if active_layout_file and active_layout_file.exists():
         final_sync = base.sync_xsq_to_layout(xsq, active_layout_file)
@@ -11662,7 +12938,52 @@ def run_variant(
         base.indent_xml(xsq.root)
     except Exception:
         pass
+    head = xsq.root.find("head")
+    if head is not None and getattr(audio, "dur_s", 0):
+        duration_node = head.find("sequenceDuration")
+        if duration_node is None:
+            duration_node = ET.SubElement(head, "sequenceDuration")
+        duration_node.text = f"{float(audio.dur_s):.3f}"
+    if active_layout_file and active_layout_file.exists():
+        row_check = base.validate_xsq_layout_rows(xsq, active_layout_file)
+        if not row_check["passed"]:
+            raise RuntimeError("XSQ is missing editable model rows: " + ", ".join(row_check["missing_rows"]))
+        log(f"Editable model rows validated: {row_check['actual_mapped_rows']}/{row_check['expected_rows']}")
+    from xlights.xml_io import materialize_native_effect_tables
+    materialize_native_effect_tables(xsq.root)
     xsq.tree.write(out_path, encoding="utf-8", xml_declaration=True)
+    try:
+        from core.musical_bed import apply_musical_bed
+        try:
+            energy = float(np.clip(np.mean(audio.rms01), 0.0, 1.0))
+        except Exception:
+            energy = 0.45
+        bed = apply_musical_bed(out_path, max(1000, int(audio.dur_s * 1000)), energy)
+        log(f"Musical bed: models={bed['models']} gaps={bed['beds']} level={bed.get('level')}")
+    except Exception as exc:
+        log(f"Musical bed skipped: {exc!r}")
+    try:
+        import os
+        from core.vivid_style import apply_vivid_style
+        if os.environ.get("HELIX_VIVID", "1") != "0":
+            song_sections = None
+            try:
+                from xlights.xsq_writer import detect_sections
+                song_sections = [
+                    {"label": sec.label, "start_ms": sec.start_ms, "end_ms": sec.end_ms, "energy": sec.energy}
+                    for sec in detect_sections(audio)
+                ]
+            except Exception:
+                song_sections = None
+            vivid = apply_vivid_style(
+                out_path,
+                active_layout_file,
+                keep_bed=os.environ.get("HELIX_MUSICAL_BED", "0") == "1",
+                sections=song_sections,
+            )
+            log(f"Vivid style: ac={vivid['ac_models']} rgb={vivid['rgb_models']} added={vivid['added']} bed_kept={vivid['bed_kept']}")
+    except Exception as exc:
+        log(f"Vivid style skipped: {exc!r}")
 
     if GENERATE_SHOWCASE:
         showcase_path = out_path.with_name(f"{out_path.stem}.showcase.xsq")
@@ -11700,6 +13021,7 @@ def run_variant(
         "payload": payload,
         "quality": payload.get("quality", {}),
         "audit": payload.get("audit", {}),
+        "self_improving_scoring": payload.get("self_improving_scoring", {}),
         "polish": payload.get("polish", {}),
     }
 
@@ -11710,7 +13032,7 @@ def parse_args(style: VariantStyle, argv: list[str] | None = None) -> argparse.N
         epilog=(
             "One-click vendor-quality example:\n"
             "  python main.py --profile master -- --template template.xsq --audio song.wav "
-            "--no-prompt --polish --variants 3 --auto-shortlist --learn-from-my-xsqs"
+            "--no-prompt --polish --variants 3 --auto-shortlist"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -11730,6 +13052,8 @@ def parse_args(style: VariantStyle, argv: list[str] | None = None) -> argparse.N
     parser.add_argument("--keyboard-mix", type=float, dest="keyboard_mix", help="Polyphonic keyboard intensity")
     parser.add_argument("--model-overrides-file", dest="model_overrides_file", help="Optional JSON file for group/model mapping overrides")
     parser.add_argument("--layout-file", dest="layout_file", help="xLights layout XML/XBKP for spatial routing")
+    parser.add_argument("--power-metadata-file", dest="power_metadata_file", help="Optional JSON file with circuit and prop power metadata")
+    parser.add_argument("--fail-on-power-risk", dest="fail_on_power_risk", action="store_true", help="Fail report validation when enabled power metadata reports risk")
     parser.add_argument("--use-moises", action="store_true", help="Use Moises stem separation when possible")
     parser.add_argument("--moises-api-key", dest="moises_api_key", help="Moises API key")
     parser.add_argument("--sync-lyrics-heads", action="store_true", help="Sync lyric timing to head/face props")
@@ -11746,6 +13070,7 @@ def parse_args(style: VariantStyle, argv: list[str] | None = None) -> argparse.N
     parser.add_argument("--xlights-features-json", dest="xlights_features_json", help="Optional xLights feature catalog JSON path")
     parser.add_argument("--strict-xlights-effects", dest="strict_xlights_effects", action="store_true", help="Allow only effect names known to xLights catalog")
     parser.add_argument("--allow-unknown-effects", dest="strict_xlights_effects", action="store_false", help="Allow non-catalog effect names")
+    parser.add_argument("--music-style", choices=("edm", "rock", "pop", "orchestral", "ambient", "experimental"), help="Apply a musical style profile to native xLights effect choices")
     parser.add_argument("--base-effect", dest="base_effect", help="Preferred effect name for base layer")
     parser.add_argument("--motion-effect", dest="motion_effect", help="Preferred effect name for motion layer")
     parser.add_argument("--accent-effect", dest="accent_effect", help="Preferred effect name for accent layer")
@@ -11767,23 +13092,28 @@ def parse_args(style: VariantStyle, argv: list[str] | None = None) -> argparse.N
     parser.add_argument("--workspace-history-limit", type=int, dest="workspace_history_limit", help="Max recent XSQ files to scan from workspace history")
     parser.add_argument("--workspace-history", dest="workspace_history_enabled", action="store_true", help="Enable local XSQ history scanning")
     parser.add_argument("--no-workspace-history", dest="workspace_history_enabled", action="store_false", help="Disable local XSQ history scanning")
+    parser.add_argument("--learning-memory-file", dest="learning_memory_file", help="JSON file for Helix-generated-only scoring memory")
+    parser.add_argument("--learning-memory", dest="learning_memory_enabled", action="store_true", help="Enable Helix-generated-only scoring memory")
+    parser.add_argument("--no-learning-memory", dest="learning_memory_enabled", action="store_false", help="Disable scoring memory writes")
     parser.add_argument("--auto-timing-tracks", dest="auto_timing_tracks", action="store_true", help="Write extended Queen Mary style timing tracks")
     parser.add_argument("--no-auto-timing-tracks", dest="auto_timing_tracks", action="store_false", help="Disable extended timing-track output")
     parser.add_argument("--pixel-reactive", dest="pixel_reactive", action="store_true", help="Enable family-aware reactive pixel choreography for compatible models")
     parser.add_argument("--no-pixel-reactive", dest="pixel_reactive", action="store_false", help="Disable the reactive pixel choreography pass")
+    parser.add_argument("--audio-reactive-profile", dest="audio_reactive_profile", help="Audio-reactive preset: off/subtle/balanced/showcase/max")
+    parser.add_argument("--audio-reactive-intensity", type=float, dest="audio_reactive_intensity", help="Audio-reactive catalog cue intensity (0.0-2.0)")
     parser.add_argument("--matrix-intelligence", dest="matrix_intelligence", action="store_true", help="Enable matrix-first shader planning in report output")
     parser.add_argument("--no-matrix-intelligence", dest="matrix_intelligence", action="store_false", help="Disable matrix-first shader planning")
     parser.add_argument("--video-file", dest="video_file", help="Optional MP4 file for hybrid audio-plus-video matrix planning")
     parser.add_argument("--blend-rules-file", dest="blend_rules_file", help="Optional JSON overrides for matrix blend planning")
     parser.add_argument("--polish", dest="polish_enabled", action="store_true", help="Run the post-generation polish pass")
     parser.add_argument("--no-polish", dest="polish_enabled", action="store_false", help="Skip the post-generation polish pass")
-    parser.add_argument("--variants", type=int, dest="variant_count", default=3, help="Number of runtime variants to generate and score")
+    parser.add_argument("--variants", type=int, dest="variant_count", default=1, help="Number of runtime variants to generate and score (default: 1; use --variants 3 --auto-shortlist to compare)")
     parser.add_argument("--auto-shortlist", dest="auto_shortlist", action="store_true", help="Promote the best-scoring runtime variant to the canonical output")
     parser.add_argument("--vendor-bar", dest="vendor_bar", action="store_true", help="Enforce paid-vendor level quality thresholds during shortlist and reporting")
     parser.add_argument("--vendor-min-quality", type=float, dest="vendor_min_quality_score", help="Minimum quality score required for vendor-bar pass")
     parser.add_argument("--vendor-min-audit", type=float, dest="vendor_min_audit_score", help="Minimum audit score required for vendor-bar pass")
     parser.add_argument("--vendor-max-rejected", type=int, dest="vendor_max_rejected_effects", help="Maximum rejected effects allowed for vendor-bar pass")
-    parser.add_argument("--learn-from-my-xsqs", dest="learn_from_my_xsqs", action="store_true", help="Learn palette, density, and prop behavior from prior high-scoring XSQs in the workspace history folder")
+    parser.add_argument("--learn-from-my-xsqs", dest="learn_from_my_xsqs", action="store_true", help="Deprecated compatibility flag; learning is limited to Helix-generated sequences only")
     parser.add_argument("--birdsong", dest="birdsong_enabled", action="store_true", help="Enable the birdsong phrase engine overlay")
     parser.add_argument("--no-birdsong", dest="birdsong_enabled", action="store_false", help="Disable the birdsong phrase engine overlay")
     parser.add_argument("--birdsong-auto", dest="birdsong_auto", action="store_true", help="Auto-enable birdsong when audio confidence is high")
@@ -11791,6 +13121,10 @@ def parse_args(style: VariantStyle, argv: list[str] | None = None) -> argparse.N
     parser.add_argument("--birdsong-intensity", type=float, dest="birdsong_intensity", help="Birdsong layer intensity (0.2-2.4)")
     parser.add_argument("--birdsong-min-confidence", type=float, dest="birdsong_min_confidence", help="Minimum auto-detect confidence threshold (0.0-1.0)")
     parser.add_argument("--birdsong-profile", dest="birdsong_profile", help="wild/canopy/ambient/dawn")
+    parser.add_argument("--hardkor", dest="hardkor_enabled", action="store_true", help="Enable hardKor AC-first placement machine")
+    parser.add_argument("--no-hardkor", dest="hardkor_enabled", action="store_false", help="Disable hardKor AC-first placement machine")
+    parser.add_argument("--hardkor-intensity", type=float, dest="hardkor_intensity", help="hardKor placement intensity multiplier (0.25-2.5)")
+    parser.add_argument("--hardkor-profile", dest="hardkor_profile", help="hardKor profile key (default: ac256)")
     parser.add_argument("--settings", default=f"{style.version}.settings.json", help="Settings JSON path")
     parser.add_argument("--output-dir", help="Optional output folder override")
     parser.add_argument("--no-prompt", action="store_true", help="Run without interactive prompts")
@@ -11802,6 +13136,7 @@ def parse_args(style: VariantStyle, argv: list[str] | None = None) -> argparse.N
         debug_validation=True,
         auto_timing_tracks=True,
         workspace_history_enabled=True,
+        learning_memory_enabled=True,
         pixel_reactive=True,
         matrix_intelligence=True,
         polish_enabled=True,
@@ -11810,6 +13145,7 @@ def parse_args(style: VariantStyle, argv: list[str] | None = None) -> argparse.N
         vendor_bar=False,
         birdsong_enabled=False,
         birdsong_auto=False,
+        hardkor_enabled=False,
     )
     return parser.parse_args(argv)
 
@@ -11879,6 +13215,10 @@ def main_for(version: str, argv: list[str] | None = None) -> None:
     if layout_file is not None and not layout_file.exists():
         log(f"Layout file not found for spatial routing: {layout_file}")
         layout_file = None
+    power_metadata_file = resolve_path(folder, args.power_metadata_file) if args.power_metadata_file else None
+    if power_metadata_file is not None and not power_metadata_file.exists():
+        log(f"Power metadata file not found: {power_metadata_file}")
+        power_metadata_file = None
     xlights_repo = resolve_path(folder, args.xlights_repo) if args.xlights_repo else xfb.discover_xlights_repo(folder)
     if xlights_repo is not None and not (xlights_repo / "xLights" / "effects").exists():
         log(f"xLights repo path missing expected effects folder: {xlights_repo}")
@@ -11900,6 +13240,10 @@ def main_for(version: str, argv: list[str] | None = None) -> None:
         log(f"Blend rules file not found; using default matrix blend rules: {blend_rules_file}")
         blend_rules_file = None
     moises_key = (args.moises_api_key or "").strip() or os.environ.get("MOISES_API_KEY", "")
+    audio_reactive_profile, audio_reactive_intensity = resolve_audio_reactive_tuning(
+        args.audio_reactive_profile,
+        args.audio_reactive_intensity,
+    )
     tuning = RuntimeTuning(
         polyphony_override=int(args.polyphony) if args.polyphony is not None else None,
         cane_focus=float(args.cane_focus if args.cane_focus is not None else 1.0),
@@ -11932,13 +13276,19 @@ def main_for(version: str, argv: list[str] | None = None) -> None:
         workspace_history_enabled=bool(args.workspace_history_enabled),
         workspace_history_folder=workspace_history_folder,
         workspace_history_limit=max(4, int(args.workspace_history_limit if args.workspace_history_limit is not None else 24)),
+        learning_memory_enabled=bool(args.learning_memory_enabled),
+        learning_memory_file=(resolve_path(folder, args.learning_memory_file) if args.learning_memory_file else None),
         auto_timing_tracks=bool(args.auto_timing_tracks),
         pixel_reactive=bool(args.pixel_reactive),
+        audio_reactive_profile=audio_reactive_profile,
+        audio_reactive_intensity=audio_reactive_intensity,
         matrix_intelligence=bool(args.matrix_intelligence),
         video_file=video_file,
         blend_rules_file=blend_rules_file,
         polish_enabled=bool(args.polish_enabled),
-        variant_count=max(1, int(args.variant_count if args.variant_count is not None else 3)),
+        variant_count=sequence_scoring.plan_variations(
+            int(args.variant_count if args.variant_count is not None else 3)
+        ).capped_count,
         auto_shortlist=bool(args.auto_shortlist),
         learn_from_my_xsqs=bool(args.learn_from_my_xsqs),
         vendor_bar=bool(args.vendor_bar),
@@ -11953,13 +13303,41 @@ def main_for(version: str, argv: list[str] | None = None) -> None:
         birdsong_intensity=base.clamp(float(args.birdsong_intensity if args.birdsong_intensity is not None else 1.0), 0.2, 2.4),
         birdsong_min_confidence=base.clamp(float(args.birdsong_min_confidence if args.birdsong_min_confidence is not None else 0.45), 0.0, 1.0),
         birdsong_profile=str((args.birdsong_profile or "wild").strip().lower() or "wild"),
+        hardkor_enabled=bool(args.hardkor_enabled),
+        hardkor_intensity=base.clamp(float(args.hardkor_intensity if args.hardkor_intensity is not None else 1.0), 0.25, 2.5),
+        hardkor_profile=str((args.hardkor_profile or "ac256").strip().lower() or "ac256"),
+        power_metadata_file=power_metadata_file,
+        fail_on_power_risk=bool(args.fail_on_power_risk),
     )
+    if args.music_style and not tuning.hardkor_enabled:
+        from core.style_engine import get_style_profile, style_effect_contract
+        contract = style_effect_contract(get_style_profile(args.music_style))
+        # Explicit effect overrides take precedence over the style preset.
+        if args.base_effect is None:
+            tuning.base_effect = contract["base_effect"]
+        if args.motion_effect is None:
+            tuning.motion_effect = contract["motion_effect"]
+        if args.accent_effect is None:
+            tuning.accent_effect = contract["accent_effect"]
+        log(f"Music style: {contract['style']} -> {tuning.base_effect}/{tuning.motion_effect}/{tuning.accent_effect}")
     if tuning.vendor_bar:
         # Vendor-bar mode forces the higher-quality generation path.
         tuning.auto_shortlist = True
         tuning.polish_enabled = True
         tuning.variant_count = max(3, int(tuning.variant_count))
         tuning.workspace_history_enabled = True
+    if tuning.hardkor_enabled:
+        # hardKor is AC-first by design: keep the effect family constrained and
+        # allow deeper layer stacks for deterministic multi-stem choreography.
+        tuning.ac_lights_only = True
+        tuning.base_effect = "On"
+        tuning.motion_effect = "Ramp"
+        tuning.accent_effect = "On"
+        tuning.pixel_reactive = False
+        tuning.birdsong_enabled = False
+        tuning.birdsong_auto = False
+        tuning.max_layers_per_prop = max(24, int(tuning.max_layers_per_prop))
+        tuning.min_effect_ms = max(50, int(tuning.min_effect_ms))
     style = apply_runtime_style(style, tuning)
 
     template = resolve_path(folder, args.template) if args.template else base.find_template_xsq(folder)
@@ -11984,6 +13362,10 @@ def main_for(version: str, argv: list[str] | None = None) -> None:
     if output_dir is None:
         output_dir = folder / style.family
     output_dir.mkdir(parents=True, exist_ok=True)
+    if tuning.learning_memory_enabled and tuning.learning_memory_file is None:
+        tuning.learning_memory_file = output_dir / "helix_learning_memory.json"
+    elif not tuning.learning_memory_enabled:
+        tuning.learning_memory_file = None
 
     log(f"Template: {template.name}")
     log(
@@ -12006,14 +13388,17 @@ def main_for(version: str, argv: list[str] | None = None) -> None:
         f"lyrics_sync={int(bool(tuning.sync_lyrics_heads))}, "
         f"birdsong={int(bool(tuning.birdsong_enabled))}/{int(bool(tuning.birdsong_auto))}/"
         f"{tuning.birdsong_intensity:.2f}/{tuning.birdsong_min_confidence:.2f}/{tuning.birdsong_profile}, "
+        f"hardkor={int(bool(tuning.hardkor_enabled))}/{tuning.hardkor_intensity:.2f}/{tuning.hardkor_profile}, "
         f"workspace_history={int(bool(tuning.workspace_history_folder))}:{tuning.workspace_history_limit}, "
         f"matrix={int(bool(tuning.matrix_intelligence))}, "
+        f"audio_reactive={tuning.audio_reactive_profile}/{tuning.audio_reactive_intensity:.2f}, "
         f"polish={int(bool(tuning.polish_enabled))}, "
         f"variants={tuning.variant_count}, shortlist={int(bool(tuning.auto_shortlist))}, "
         f"vendor_bar={int(bool(tuning.vendor_bar))}:"
         f"{tuning.vendor_min_quality_score:.1f}/"
         f"{tuning.vendor_min_audit_score:.1f}/"
         f"{tuning.vendor_max_rejected_effects}, "
+        f"power={int(bool(tuning.power_metadata_file))}/{int(bool(tuning.fail_on_power_risk))}, "
         f"learn_xsqs={int(bool(tuning.learn_from_my_xsqs))}, "
         f"overrides={len(overrides_payload)}"
     )
@@ -12021,14 +13406,39 @@ def main_for(version: str, argv: list[str] | None = None) -> None:
     log(f"Processing {len(audios)} audio file(s) with {style.version}...")
     runtime_candidates = build_runtime_candidates(style, tuning, tuning.variant_count)
 
+    # Per-song in-memory DSP cache. Source/configuration checks guard against
+    # accidentally reusing another song's features across candidate variants.
+    class _SongAnalysisCache:
+        def __init__(self, source: Path, configuration: tuple[bool, str]):
+            self.source = source.resolve()
+            self.configuration = configuration
+            self.values: dict[str, object] = {}
+
+        def validate_source(self, source: Path) -> None:
+            if source.resolve() != self.source:
+                raise ValueError("Audio analysis cache source mismatch")
+
+        def validate_configuration(self, configuration: tuple[bool, str]) -> None:
+            if configuration != self.configuration:
+                raise ValueError("Audio analysis cache configuration mismatch")
+
+        def get(self, key: str, factory, *, copy_result: bool = False):
+            if key not in self.values:
+                self.values[key] = factory()
+            return copy.deepcopy(self.values[key]) if copy_result else self.values[key]
+
+    song_failures: list[tuple[Path, Exception]] = []
     for i, audio in enumerate(audios, 1):
         out = variant_output_name(audio, output_dir, style.version)
         log(f"\n[{i}/{len(audios)}] {audio.name} -> {out.name}")
         try:
+            song_caches: dict[tuple[bool, str], _SongAnalysisCache] = {}
             candidate_results: list[dict[str, object]] = []
             for idx, candidate in enumerate(runtime_candidates, 1):
                 candidate_out = out if idx == 1 else variant_output_name(audio, output_dir, candidate.style.version)
                 log(f"  Variant {idx}/{len(runtime_candidates)}: {candidate.label} -> {candidate_out.name}")
+                configuration = (bool(candidate.tuning.use_moises), candidate.tuning.moises_api_key or "")
+                song_cache = song_caches.setdefault(configuration, _SongAnalysisCache(audio, configuration))
                 result = run_variant(
                     candidate.style,
                     template,
@@ -12036,11 +13446,18 @@ def main_for(version: str, argv: list[str] | None = None) -> None:
                     candidate_out,
                     profile,
                     tuning=replace(candidate.tuning),
+                    analysis_cache=song_cache,
                 )
                 result["label"] = candidate.label
                 result["description"] = candidate.description
                 result["style_version"] = candidate.style.version
+                candidate_payload = read_report_payload(Path(str(result.get("report_path", ""))))
+                result["payload"] = candidate_payload
+                result["self_improving_scoring"] = candidate_payload.get("self_improving_scoring", {})
                 candidate_results.append(result)
+            comparison_rankings = sequence_scoring.rank_sequence_payloads(candidate_results)
+            selected_label = str(candidate_results[0].get("label", "signature")) if candidate_results else ""
+            selected_report_path = Path(str(candidate_results[0].get("report_path", ""))) if candidate_results else report_path(out)
             if tuning.auto_shortlist and len(candidate_results) > 1:
                 best_entry = choose_best_candidate(
                     candidate_results,
@@ -12063,6 +13480,8 @@ def main_for(version: str, argv: list[str] | None = None) -> None:
                 if best_entry is not None:
                     if bool(best_entry.get("quality_gate_passed", False)):
                         promote_shortlisted_candidate(best_entry, out)
+                        selected_label = str(best_entry.get("label", selected_label))
+                        selected_report_path = report_path(out)
                         log(
                             "Auto-shortlist winner: "
                             f"{best_entry.get('label', '')} -> {Path(str(best_entry.get('output_path', out))).name}"
@@ -12070,9 +13489,53 @@ def main_for(version: str, argv: list[str] | None = None) -> None:
                     else:
                         reasons = ", ".join(str(item) for item in (best_entry.get("quality_gate_reasons") or []))
                         log(f"Auto-shortlist skipped: no candidate passed quality gates ({reasons or 'failed_quality_gates'})")
+            comparison_debug = {
+                "enabled": len(candidate_results) > 1,
+                "selected_label": selected_label,
+                "rankings": comparison_rankings,
+                "chosen_variation": next((item for item in comparison_rankings if item.get("label") == selected_label), {}),
+                "rejected_variations": [item for item in comparison_rankings if item.get("label") != selected_label],
+            }
+            for result in candidate_results:
+                candidate_report = Path(str(result.get("report_path", "")))
+                candidate_payload = read_report_payload(candidate_report)
+                if not candidate_payload:
+                    continue
+                candidate_payload["comparison_engine"] = comparison_debug
+                candidate_payload.setdefault("self_improving_scoring", {})
+                candidate_payload["self_improving_scoring"]["debug"] = {
+                    **((candidate_payload.get("self_improving_scoring") or {}).get("debug", {}) or {}),
+                    "chosen_vs_rejected_variations": comparison_debug,
+                }
+                write_report(candidate_report, candidate_payload)
+            if tuning.learning_memory_file is not None and selected_report_path.exists():
+                selected_payload = read_report_payload(selected_report_path)
+                if selected_payload:
+                    selected_payload["comparison_engine"] = comparison_debug
+                    selected_payload.setdefault("self_improving_scoring", {})
+                    selected_payload["self_improving_scoring"]["debug"] = {
+                        **((selected_payload.get("self_improving_scoring") or {}).get("debug", {}) or {}),
+                        "chosen_vs_rejected_variations": comparison_debug,
+                    }
+                rejected_for_memory = [
+                    item for item in comparison_rankings if item.get("label") != selected_label
+                ]
+                learning_result = sequence_scoring.record_learning_decision(
+                    memory_path=tuning.learning_memory_file,
+                    payload=selected_payload,
+                    decision=selected_label,
+                    rejected=rejected_for_memory,
+                )
+                if selected_payload:
+                    selected_payload["learning_memory"] = learning_result
+                    write_report(selected_report_path, selected_payload)
         except Exception as exc:
+            song_failures.append((audio, exc))
             log(f"FAILED: {audio.name}: {repr(exc)}")
 
+    if song_failures:
+        names = ', '.join(audio.name for audio, _ in song_failures)
+        raise RuntimeError(f'Helix failed for {len(song_failures)} song(s): {names}') from song_failures[0][1]
     log("\nDone.")
 
 

@@ -7,7 +7,9 @@ Required for safe integration of PR-E (audio intelligence updates).
 
 from __future__ import annotations
 
+import os
 import tempfile
+from unittest.mock import patch
 import unittest
 from pathlib import Path
 
@@ -18,6 +20,15 @@ from core import audio_intelligence
 
 class AudioCompatibilityTests(unittest.TestCase):
     """Regression tests for audio analysis fallback chains and consistency."""
+
+    def setUp(self) -> None:
+        # These old fallback fixtures deliberately test offline diagnostic mode
+        # and must not weaken the production neural-stem requirement.
+        env = patch.dict(os.environ, {
+            "HELIX_REQUIRE_NEURAL_STEMS": "0", "HELIX_USE_DEMUCS": "0",
+        })
+        env.start()
+        self.addCleanup(env.stop)
 
     def _create_synthetic_audio_file(self, duration_s: float = 5.0) -> Path:
         """Generate a temporary WAV file with synthetic audio for testing."""
@@ -40,7 +51,8 @@ class AudioCompatibilityTests(unittest.TestCase):
         
         audio = np.clip(audio, -1.0, 1.0).astype(np.float32)
         
-        tmp = Path(tempfile.mktemp(suffix=".wav"))
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as handle:
+            tmp = Path(handle.name)
         soundfile.write(str(tmp), audio, sr)
         self.addCleanup(lambda: tmp.unlink(missing_ok=True))
         return tmp
@@ -65,12 +77,11 @@ class AudioCompatibilityTests(unittest.TestCase):
         self.assertEqual(result.drum_hats_ms, [])
 
     def test_stem_analysis_fallback_to_direct_mode(self) -> None:
-        """Verify that when stem separation fails, analysis falls back to direct audio mode."""
+        """Verify explicitly selected local diagnostic fallback without Demucs."""
         audio_path = self._create_synthetic_audio_file(3.0)
         cache_dir = Path(tempfile.gettempdir())
         
-        # Both Moises and Demucs will fail (no API key, no demucs installed)
-        # Should fall back to local separation or direct analysis
+        # Explicit offline diagnostic mode never asks for a production stem model.
         result = audio_intelligence.build_stem_analysis(
             audio_path=audio_path,
             use_moises=False,  # Skip Moises attempt
@@ -80,7 +91,7 @@ class AudioCompatibilityTests(unittest.TestCase):
         
         # Should complete without exception
         self.assertIsNotNone(result)
-        self.assertIn(result.source, ["local", "direct", "demucs"])  # Any valid fallback
+        self.assertEqual(result.source, "local_hpss_diagnostic")
         
         # Peak detection should be attempted
         # (may be empty if librosa peak detection doesn't find peaks in synthetic signal)
@@ -121,7 +132,7 @@ class AudioCompatibilityTests(unittest.TestCase):
         self.assertEqual(len(result1.drum_kicks_ms), len(result2.drum_kicks_ms))
 
     def test_direct_audio_analysis_with_synthetic_signal(self) -> None:
-        """Verify that direct audio analysis (no stems) produces valid output."""
+        """Verify that local diagnostic audio analysis produces valid output."""
         audio_path = self._create_synthetic_audio_file(6.0)
         cache_dir = Path(tempfile.gettempdir())
         
@@ -134,7 +145,7 @@ class AudioCompatibilityTests(unittest.TestCase):
         
         # Should not crash and should produce structured output
         self.assertIsNotNone(result)
-        self.assertIn(result.source, ["local", "direct", "demucs"])
+        self.assertEqual(result.source, "local_hpss_diagnostic")
         
         # All fields should be present and properly typed
         self.assertIsInstance(result.stems, dict)
@@ -161,7 +172,8 @@ class AudioCompatibilityTests(unittest.TestCase):
         import soundfile
         
         # Create an empty file (0 seconds)
-        tmp = Path(tempfile.mktemp(suffix=".wav"))
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as handle:
+            tmp = Path(handle.name)
         try:
             # Write effectively empty data
             audio = np.array([], dtype=np.float32)

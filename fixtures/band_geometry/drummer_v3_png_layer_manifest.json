@@ -1,0 +1,107 @@
+{
+  "schema": "helix.drummer_v3_png_layers.v2",
+  "asset_id": "HX_SNOWMAN_DRUMMER_V3_PNG",
+  "source_image": "fixtures/band_geometry/source/drummerbg.png",
+  "xmodel_path": "fixtures/band_geometry/models/HX_SNOWMAN_DRUMMER_V3.xmodel",
+  "layers_dir": "fixtures/band_geometry/layers",
+  "preview_dir": "fixtures/band_geometry/previews",
+  "contact_sheet": "HX_SNOWMAN_DRUMMER_V3_pose_sheet.png",
+  "required_frames": [
+    "idle_ready",
+    "kick_hit",
+    "snare_hit",
+    "snare_right_hit",
+    "hi_hat_pulse",
+    "tom_high_hit",
+    "tom_mid_hit",
+    "tom_floor_hit",
+    "left_crash",
+    "right_crash",
+    "both_crash",
+    "downbeat_impact"
+  ],
+  "layers": [
+    {
+      "id": "kick_hit",
+      "file": "drummer_hit_kick.png",
+      "targets": [
+        "HX_SNOWMAN_DRUMMER_V3_KICK"
+      ]
+    },
+    {
+      "id": "snare_hit",
+      "file": "drummer_hit_snare.png",
+      "targets": [
+        "HX_SNOWMAN_DRUMMER_V3_SNARE"
+      ]
+    },
+    {
+      "id": "snare_right_hit",
+      "file": "drummer_hit_snare_right.png",
+      "targets": [
+        "HX_SNOWMAN_DRUMMER_V3_SNARE"
+      ],
+      "hand": "right"
+    },
+    {
+      "id": "hi_hat_pulse",
+      "file": "drummer_hit_hi_hat.png",
+      "targets": [
+        "HX_SNOWMAN_DRUMMER_V3_HI_HAT"
+      ]
+    },
+    {
+      "id": "tom_high_hit",
+      "file": "drummer_hit_high_tom.png",
+      "targets": [
+        "HX_SNOWMAN_DRUMMER_V3_TOM_HIGH"
+      ]
+    },
+    {
+      "id": "tom_mid_hit",
+      "file": "drummer_hit_mid_tom.png",
+      "targets": [
+        "HX_SNOWMAN_DRUMMER_V3_TOM_MID"
+      ]
+    },
+    {
+      "id": "tom_floor_hit",
+      "file": "drummer_hit_floor_tom.png",
+      "targets": [
+        "HX_SNOWMAN_DRUMMER_V3_TOM_FLOOR"
+      ]
+    },
+    {
+      "id": "left_crash",
+      "file": "drummer_hit_left_crash.png",
+      "targets": [
+        "HX_SNOWMAN_DRUMMER_V3_CYMBAL_LEFT"
+      ]
+    },
+    {
+      "id": "right_crash",
+      "file": "drummer_hit_right_crash.png",
+      "targets": [
+        "HX_SNOWMAN_DRUMMER_V3_CYMBAL_RIGHT"
+      ]
+    },
+    {
+      "id": "both_crash",
+      "file": "drummer_hit_both_crash.png",
+      "targets": [
+        "HX_SNOWMAN_DRUMMER_V3_CYMBAL_LEFT",
+        "HX_SNOWMAN_DRUMMER_V3_CYMBAL_RIGHT"
+      ]
+    },
+    {
+      "id": "downbeat_impact",
+      "file": "drummer_downbeat_impact.png",
+      "targets": [
+        "HX_SNOWMAN_DRUMMER_V3_KICK",
+        "HX_SNOWMAN_DRUMMER_V3_SNARE",
+        "HX_SNOWMAN_DRUMMER_V3_CYMBAL_LEFT",
+        "HX_SNOWMAN_DRUMMER_V3_CYMBAL_RIGHT"
+      ]
+    }
+  ]
+}
