@@ -27,7 +27,7 @@ public class MainActivity extends Activity {
     private Spinner mode,palette,sampleLayout,sequenceChoices;
     private UiOptions options;
     private EditText variants,duration;
-    private CheckBox polish,matrix,birdsong,spatial,ac,preview,quickClip,includeBand,subtitles;
+    private CheckBox polish,matrix,birdsong,spatial,ac,preview,quickClip,includeBand,subtitles,singingFaces;
     private TextView status,log,stepTitle,results,previewStateLabel;
     private ProgressBar progress;
     private SequencingLightShowView lightShow;
@@ -103,8 +103,11 @@ public class MainActivity extends Activity {
         palette=spinner(options.paletteTitles());
         text("Choose template, Christmas, warm, cool, neon, varied or workspace colors. RGB color overrides are disabled for AC/LOR.",14,Color.LTGRAY);
         subtitles=check("Subtitles on",true);
+        singingFaces=check("Animate singing faces",true);
         select("subtitles","Optional timed lyrics · SRT");
-        text("This phone can use imported timed lyrics. Automatic transcription requires desktop Helix.",14,Color.LTGRAY);
+        text(LocalLyrics.included(this)
+            ?"English lyrics are estimated on this phone. Subtitles and singing faces are independent. Mixed audio does not identify backing singers."
+            :"This build needs an SRT to supply timed lyrics. Subtitles and singing faces are independent.",14,Color.LTGRAY);
         quickClip=check("Quick clip · sequence only the first 10 seconds",false);
         preview=check("Also make a preview with the soundtrack",true);
         text("A preview failure never takes away your sequence. Phone previews illustrate model-level effects; verify final playback in your lighting software.",14,Color.LTGRAY);
@@ -196,6 +199,7 @@ public class MainActivity extends Activity {
         quickClip.setChecked(p.getBoolean("quick_clip",false));sampleLayout.setSelection(options.validLayoutIndex(p.getInt("sample_layout",options.defaultLayoutIndex())));
         includeBand.setChecked(p.getBoolean("band_enabled",true));
         subtitles.setChecked(p.getBoolean("subtitles",true));
+        singingFaces.setChecked(p.getBoolean("singing_faces",true));
         spatial.setChecked(p.getBoolean("spatial",true));ac.setChecked(p.getBoolean("ac",false));polish.setChecked(p.getBoolean("polish",true));
         matrix.setChecked(p.getBoolean("matrix",true));birdsong.setChecked(p.getBoolean("birdsong",true));
         for(String key:selectors.keySet()){String value=p.getString("uri_"+key,"");if(!value.isEmpty()){Uri uri=Uri.parse(value);inputs.put(key,uri);selectors.get(key).setText(key+" · "+name(uri));}}
@@ -208,6 +212,7 @@ public class MainActivity extends Activity {
             .putBoolean("quick_clip",quickClip.isChecked()).putInt("sample_layout",sampleLayout.getSelectedItemPosition())
             .putBoolean("band_enabled",includeBand.isChecked())
             .putBoolean("subtitles",subtitles.isChecked())
+            .putBoolean("singing_faces",singingFaces.isChecked())
             .putBoolean("polish",polish.isChecked()).putBoolean("matrix",matrix.isChecked()).putBoolean("birdsong",birdsong.isChecked()).putInt("page",page).apply();
     }
     private void updateMode(){
@@ -234,6 +239,7 @@ public class MainActivity extends Activity {
             r.put("quick_clip",quickClip.isChecked());r.put("sample_layout",options.layout(sampleLayout.getSelectedItemPosition()));
             r.put("band_enabled",includeBand.isChecked());
             r.put("subtitles",subtitles.isChecked());
+            r.put("singing_faces",singingFaces.isChecked());
             r.put("matrix",matrix.isChecked());r.put("birdsong",birdsong.isChecked());r.put("spatial",spatial.isChecked());r.put("ac_compatible",ac.isChecked());
             JSONObject uris=new JSONObject();for(Map.Entry<String,Uri> e:inputs.entrySet())uris.put(e.getKey(),e.getValue().toString());r.put("inputs",uris);
             currentJob=new File(getFilesDir(),"jobs/"+UUID.randomUUID());getPreferences(0).edit().putString("job",currentJob.getAbsolutePath()).apply();

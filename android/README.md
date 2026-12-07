@@ -38,8 +38,13 @@ multi-job library is deferred.
   extrema, peak picking and zero crossings; long songs can take considerably
   longer than on a desktop. Independent real-song detection accuracy remains
   outside these compatibility checks.
-- Neural source separation and Whisper are unavailable. The existing HPSS
-  fallback remains active; no gender/voice identity or transcription guarantee.
+- Neural source separation remains unavailable; local HPSS is diagnostic.
+  An offline lyric review build adds about 31 MiB of English recognition
+  weights. **Subtitles on** controls exported lyric timing and named displays.
+  **Animate singing faces** independently uses word timing on compatible
+  node-mapped faces. A mixed track is not singer identity; named backings do
+  not receive candidate lyric cues. Models with no compatible mouth map stay
+  unsupported; preview mouth indicators are schematic, not xLights geometry.
 - Previews use the existing effect-level house renderer and Android H.264/AAC
   codecs, 640×360 at 15 fps, with a 1–120 second preview limit. They are simulated
   geometry, not a native xLights render or a physical-controller validation.
@@ -137,3 +142,20 @@ Read the [installation guide](../docs/ANDROID_INSTALLATION.md) before distributi
 or updating a beta. [Candidate release notes](../docs/ANDROID_STABILITY_RELEASE_NOTES.md)
 include security and update guidance for the authorized release workflow.
 
+
+### Offline lyric review build
+
+Install SDK CMake 3.22.1 and NDK 27.2.12479018, then from `android/` run
+`gradle -PhelixOfflineLyrics=true :app:assembleReview`. The build fetches the
+pinned whisper.cpp revision and verifies the checkpoint SHA-256 before
+embedding it. No network/download, account, credits or microphone is needed
+to recognize an imported WAV/MP3. The model-free build still accepts an SRT;
+a line-level SRT is not precise enough to animate each word. Review takes the
+first ten seconds in Quick clip and limits full-song analysis to ten minutes
+and five minutes of recognition compute. A missing or failed recognizer does
+not block ordinary sequence export and never fabricates lyrics.
+
+The engine uses Whisper tiny.en-q5_1, provisioned from the pinned
+[ggerganov/whisper.cpp model repository](https://huggingface.co/ggerganov/whisper.cpp/tree/5359861c739e955e79d9a303bcbc70fb988958b1);
+see the included MIT notices. Test airplane-mode import, silence, releases,
+and subtitles-on/off mouth parity on a physical ARM64 handset before promoting.

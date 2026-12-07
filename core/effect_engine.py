@@ -180,6 +180,8 @@ class RuntimeTuning:
     sync_lyrics_heads: bool = False
     subtitles: bool = True
     subtitles_file: Path | None = None
+    local_lyrics_file: Path | None = None
+    shared_lyric_faces: bool = False
     template_guidance: bool = True
     layout_file: Path | None = None
     spatial_awareness: float = 0.0
@@ -10829,8 +10831,12 @@ def run_variant(
     if neural_stems and vocal_stem is None:
         raise ai.NeuralStemRequired("Whisper requires the Demucs vocal stem.")
     from core import subtitle_export
-    want_lyrics = tuning.subtitles or tuning.sync_lyrics_heads
-    if want_lyrics and tuning.subtitles_file is not None:
+    want_lyrics = tuning.subtitles or tuning.sync_lyrics_heads or tuning.shared_lyric_faces
+    if want_lyrics and tuning.local_lyrics_file is not None:
+        from core.local_lyric_faces import load_local_words
+        lyric_events = load_local_words(tuning.local_lyrics_file)
+        log(f"On-device mixed-audio lyric candidates: {len(lyric_events)} (singer identity unverified)")
+    elif want_lyrics and tuning.subtitles_file is not None:
         lyric_events = subtitle_export.load_srt(tuning.subtitles_file)
         log(f"Imported subtitle cues: {len(lyric_events)}")
     elif want_lyrics and neural_stems and vocal_stem is not None:
@@ -10957,6 +10963,20 @@ def run_variant(
 
     from core.native_face_instructions import exclusive_face_targets
     phoneme_owned_targets = exclusive_face_targets(parsed_layout)
+    local_faces, local_face_cues = [], []
+    if tuning.shared_lyric_faces and active_layout_file and not (
+            tuning.ac_lights_only or tuning.hardkor_enabled):
+        from core import local_lyric_faces
+        from core.singing_face_discovery import detect_singing_faces
+        from core.singing_face_routing import route_singing_faces
+        local_faces = detect_singing_faces(active_layout_file, include_external=False)
+        # Reserve even an ambiguous or backing face; no fabricated words or
+        # fallback beat flashes when the candidate stream is empty.
+        all_faces = {face.model for face in route_singing_faces(local_faces)}
+        phoneme_owned_targets |= local_lyric_faces.owned_props(parsed_layout, all_faces)
+        local_face_cues = list(local_lyric_faces.instructions(
+            local_lyric_faces.candidate_faces(active_layout_file), lyric_events, song_length_ms,
+            imported=tuning.local_lyrics_file is None))
 
     def reject_effect(
         nm: str,
@@ -12193,6 +12213,22 @@ def run_variant(
         if unmapped_snowman_faces:
             log(f"Snowman face cues unresolved: {unmapped_snowman_faces}; no substitute body effects emitted")
 
+    if local_face_cues:
+        from core.native_face_instructions import face_template
+        placed = 0
+        for cue in local_face_cues:
+            st, en = cue["start_ms"], cue["end_ms"]
+            if in_blackout(st):
+                continue
+            template = face_template(cue, local_faces, xsq.on_tpl.palette)
+            if template and attempt_place_effect(
+                    nm=cue["target_model"], layer_key="accent", start_ms=st, end_ms=en,
+                    effect_name="Faces", template_to_use=template,
+                    stem_priority=priorities.get("vocals", priorities["other"]),
+                    source_label=cue["label"], minimum_duration_ms=1, native_phoneme=True):
+                placed += 1
+        log(f"On-device shared-lyric Faces: {placed}/{len(local_face_cues)}; no backing assignment.")
+
     spatial_track: list[tuple[str, int, int]] = []
     if not hardkor_mode and not structured_mode:
         spatial_spans, spatial_count = apply_spatial_chase(
@@ -13051,6 +13087,8 @@ def parse_args(style: VariantStyle, argv: list[str] | None = None) -> argparse.N
     parser.add_argument("--no-subtitles", dest="subtitles", action="store_false", default=True,
                         help="Disable lyric timing and named subtitle matrix output")
     parser.add_argument("--subtitles-file", help="Optional local SRT with time-aligned lyrics")
+    parser.add_argument("--local-lyrics-file", help=argparse.SUPPRESS)
+    parser.add_argument("--shared-lyric-faces", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--template-guidance", dest="template_guidance", action="store_true", help="Analyze the selected template to guide effect-family choices")
     parser.add_argument("--no-template-guidance", dest="template_guidance", action="store_false", help="Disable template-guided effect analysis")
     parser.add_argument("--spatial-awareness", type=float, dest="spatial_awareness", help="0.0-1.0 spatial chase intensity")
@@ -13249,6 +13287,8 @@ def main_for(version: str, argv: list[str] | None = None) -> None:
         sync_lyrics_heads=bool(args.sync_lyrics_heads),
         subtitles=bool(args.subtitles),
         subtitles_file=resolve_path(folder, args.subtitles_file) if args.subtitles_file else None,
+        local_lyrics_file=resolve_path(folder, args.local_lyrics_file) if args.local_lyrics_file else None,
+        shared_lyric_faces=args.shared_lyric_faces,
         template_guidance=bool(args.template_guidance),
         layout_file=layout_file,
         spatial_awareness=base.clamp(float(args.spatial_awareness if args.spatial_awareness is not None else 0.0), 0.0, 1.0),

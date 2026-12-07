@@ -2,6 +2,15 @@
 
 Release status lives in `BETA_1_4_RELEASE_CHECKLIST.md`. Release is not approved.
 
+## December 7 · Android offline lyrics drive compatible singing faces (review)
+
+**Goal:** Song to timed English lyric candidates to editable xLights mouth cues without a desktop, upload, paid service, or lyric file. Keep the subtitle checkbox independent of singing.
+**Changed:** Android JNI/Gradle and pinned checkpoint staging; native service and settings; bounded PCM/transcription bridge; existing sequence builder's native Faces path; schematic phone-preview mouth strip; Python and Android instrumentation tests.
+**New behavior:** Optional review build packages 31 MiB tiny.en-q5_1 with a verified SHA-256. Android decodes locally, retains plausible timed words only, and applies existing estimated shapes to real, unambiguous node-mapped lead/unison faces. Quiet gaps are not filled; ambiguous and known backing faces do not inherit mixed-stream words. Only the independent subtitles control emits the subtitle timing/display, as in #305.
+**Preserved:** Existing desktop/independent vocal qualification, imported bundle behavior, AC/LOR restrictions, xLights mappings, and all channel addressing. No release, approval, controller change or new singer-identity claim.
+**Evidence:** Host CPU build of the exact native backend; silence produced no tokens. Host run through Android's bridge, using two eligible fixture faces and one backing face: 20 seconds of the cleared AlbumDB mix yielded 34 timed candidates and 45 native mouth effects per eligible face. Decoded xLights 2026.18 output: 400/400 frames byte-equal on all 720 fixture face channels with subtitles switched off, 114 frames dark there, backing dark on all 400. Editable lyrics track drops from 34 marks to zero. Focused regressions cover timing, silence, safe routing, SRT precedence, and the schematic preview.
+**Limitations and risks:** Real song lyrics still miss or mishear some words. Mix-only English recognition is not simultaneous singer separation or acoustically verified phonemes, and may follow a backing voice as shared lyrics. Android APK compilation, airplane-mode ARM64 performance and usable accuracy across songs still need qualification; x86_64 instrumented quiet-input test is wired into Android CI. Build-flag gated, no public release. Use #272 for the Command Center handoff when direct write is unavailable.
+
 ## December 7 · Default lyric timing and named subtitle matrices
 
 **Goal:** Give both desktop and standalone Android one visible, checked-by-default “Subtitles on” control.
