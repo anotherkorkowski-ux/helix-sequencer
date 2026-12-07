@@ -10830,7 +10830,8 @@ def run_variant(
         raise ai.NeuralStemRequired("Whisper requires the Demucs vocal stem.")
     from core import subtitle_export
     want_lyrics = tuning.subtitles or tuning.sync_lyrics_heads
-    if want_lyrics and tuning.subtitles_file is not None:
+    # Imported cue input is independent of the caption output switch.
+    if tuning.subtitles_file is not None:
         lyric_events = subtitle_export.load_srt(tuning.subtitles_file)
         log(f"Imported subtitle cues: {len(lyric_events)}")
     elif want_lyrics and neural_stems and vocal_stem is not None:
@@ -12975,6 +12976,11 @@ def run_variant(
     if lyric_track and not tuning.ac_lights_only:
         subtitle_targets = subtitle_export.finalize_file(out_path, active_layout_file)
         log(f"Named subtitle matrix displays: {subtitle_targets}")
+    # The finishing passes may add inline effects. Native serialization must
+    # be identical with or without the subtitle finalizer.
+    finished_tree = ET.parse(out_path)
+    materialize_native_effect_tables(finished_tree.getroot())
+    finished_tree.write(out_path, encoding="utf-8", xml_declaration=True)
 
     if GENERATE_SHOWCASE:
         showcase_path = out_path.with_name(f"{out_path.stem}.showcase.xsq")

@@ -84,3 +84,21 @@ def test_reused_template_removes_only_helix_owned_rows(tmp_path):
     s.clear_generated(root)
     assert s.read_track(root)==[]
     assert [e.get("label") for e in root.findall(".//Effect[@name='Text']")]==["Authored sign"]
+
+
+def test_generated_caption_marks_cannot_drive_the_vivid_hit_clock(tmp_path):
+    from core.vivid_style import _hit_times
+    p = tmp_path / "layout.xml"
+    _layout(p)
+    root = ET.fromstring("""<xsequence><ElementEffects>
+      <Element name="Beats" type="timing"><EffectLayer>
+        <Effect startTime="110" endTime="160"/>
+      </EffectLayer></Element>
+      <Element name="Main Matrix" type="model"><EffectLayer>
+        <Effect name="Text" label="Authored" startTime="250" endTime="350"/>
+      </EffectLayer></Element>
+    </ElementEffects></xsequence>""")
+    before = _hit_times(root)
+    assert before == [110, 250]
+    assert s.write(root, [("SNOW", 500, 1250), ("GLOW", 2250, 3100)], p)
+    assert _hit_times(root) == before

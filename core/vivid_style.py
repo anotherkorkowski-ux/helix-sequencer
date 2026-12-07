@@ -368,9 +368,15 @@ def _palettes_for_layout(root: ET.Element, layout_path: Path | None, sections: l
 
 
 def _hit_times(root: ET.Element) -> list[int]:
+    from core.subtitle_export import TRACK, is_generated_caption_effect
+
+    caption_marks = set(root.findall(
+        f"./ElementEffects/Element[@type='timing'][@name='{TRACK}']/.//Effect"
+    ))
     hits = []
     for effect in root.iter("Effect"):
-        if effect.attrib.get("source") == "HelixMusicalBed":
+        if (effect in caption_marks or is_generated_caption_effect(effect)
+                or effect.attrib.get("source") == "HelixMusicalBed"):
             continue
         try:
             start = int(float(effect.attrib.get("startTime", "0") or 0))

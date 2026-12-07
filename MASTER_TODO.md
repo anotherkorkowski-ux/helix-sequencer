@@ -2,6 +2,14 @@
 
 Release status lives in `BETA_1_4_RELEASE_CHECKLIST.md`. Release is not approved.
 
+## December 7 · Review only: caption switch native parity
+
+**Goal:** Imported captions can be hidden without changing ordinary light channels.
+**Changed:** Android import bridge, engine finalization, generated subtitle helper, Vivid hit collector, and focused tests. Explicit imported timing remains available in both modes. Vivid ignores only the generated lyric track and generated caption Text; native effect/reference tables are serialized after finishing regardless of caption setting.
+**Preserved:** Existing manual timing, authored text, named board routing, silence, SRT/Show ZIP output, and separate face toggles. No new recognizer or background-vocal logic.
+**Evidence:** 28 focused tests, identical synthetic six-second audio on both paths, both Show ZIPs valid, and 120/120 native frames byte-identical outside the caption matrix. Caption board lit in the expected 32 frames. Before repair the ordinary board differed in 46/120 frames.
+**Limitations:** This is a fork review candidate, not an approved build or release. Physical Android import/save, full Hook motion, and whole-repository regression checks remain open.
+
 ## December 7 · Default lyric timing and named subtitle matrices
 
 **Goal:** Give both desktop and standalone Android one visible, checked-by-default “Subtitles on” control.

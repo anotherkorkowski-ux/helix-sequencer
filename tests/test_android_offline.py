@@ -140,4 +140,4 @@ def test_android_subtitles_enabled_by_default_and_srt_forwarded(tmp_path):
     assert '--no-subtitles' not in build_args({}, job, tmp_path)
     assert '--subtitles-file' in build_args({}, job, tmp_path)
     args = build_args({'subtitles': False}, job, tmp_path)
-    assert '--no-subtitles' in args and '--subtitles-file' not in args
+    assert '--no-subtitles' in args and '--subtitles-file' in args

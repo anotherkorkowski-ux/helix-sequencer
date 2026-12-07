@@ -126,6 +126,10 @@ def write(root, timing, layout=None, *, enabled=True, allow_display=True):
     return sorted(targets)
 
 
+def is_generated_caption_effect(effect):
+    return effect.get("name") == "Text" and effect.get("label") == _EFFECT_LABEL
+
+
 def clear_generated(root):
     for section in ("DisplayElements", "ElementEffects"):
         parent = root.find(section)
@@ -137,7 +141,7 @@ def clear_generated(root):
             elif section == "ElementEffects":
                 for layer in row:
                     for effect in list(layer):
-                        if effect.get("name") == "Text" and effect.get("label") == _EFFECT_LABEL:
+                        if is_generated_caption_effect(effect):
                             layer.remove(effect)
 
 

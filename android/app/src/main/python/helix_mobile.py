@@ -112,7 +112,7 @@ def build_args(request, job, engine):
         args.append('--no-orchestrator-template-promotion')
     if not request.get('subtitles', True):
         args.append('--no-subtitles')
-    elif (job/'input/lyrics.srt').is_file():
+    if (job/'input/lyrics.srt').is_file():
         args.extend(['--subtitles-file', str(job/'input/lyrics.srt')])
     args.append('--polish' if request.get('polish', True) else '--no-polish')
     if request.get('quick_clip', False):
