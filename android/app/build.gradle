@@ -1,6 +1,9 @@
 plugins { id 'com.android.application'; id 'com.chaquo.python' }
 // Release builds remain unsigned until the project owner supplies the established
 // upload key. Never silently sign a production bundle with the debug certificate.
+// Build-time switch for the first native lyric review; no runtime download.
+def offlineLyrics = providers.gradleProperty('helixOfflineLyrics').orElse('false').get().toBoolean()
+def lyricAssets = layout.buildDirectory.dir('generated/helixLyricAssets')
 def signingKeys = ['HELIX_ANDROID_KEYSTORE', 'HELIX_ANDROID_STORE_PASSWORD', 'HELIX_ANDROID_KEY_ALIAS', 'HELIX_ANDROID_KEY_PASSWORD']
 def releaseSigning = signingKeys.collect { System.getenv(it) }
 if (releaseSigning.any { it } && !releaseSigning.every { it }) {
@@ -9,6 +12,11 @@ if (releaseSigning.any { it } && !releaseSigning.every { it }) {
 android {
     namespace 'org.helixsequencer.android'
     compileSdk 36
+    if (offlineLyrics) {
+        ndkVersion '27.2.12479018'
+        externalNativeBuild { cmake { path 'src/main/cpp/CMakeLists.txt'; version '3.22.1' } }
+        sourceSets { main { assets.srcDir lyricAssets } }
+    }
     defaultConfig {
         applicationId 'org.helixsequencer.android'
         minSdk 26
@@ -17,6 +25,7 @@ android {
         versionName '1.4.0-beta'
         ndk { abiFilters 'arm64-v8a', 'x86_64' }
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+        testInstrumentationRunnerArguments requireOfflineLyrics: offlineLyrics.toString()
         manifestPlaceholders = [helixAppLabel: 'Helix Beta 1.4']
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
@@ -76,3 +85,14 @@ tasks.configureEach {
     if (name.startsWith('install') && name.endsWith('PythonRequirements')) { dependsOn 'buildPurePythonDeps' }
 }
 
+
+if (offlineLyrics) {
+    tasks.register('stageLyricModel', Exec) {
+        workingDir '../..'
+        inputs.file '../../tools/stage_android_lyric_model.py'
+        outputs.file lyricAssets.map { it.file('ggml-tiny.en-q5_1.bin') }
+        commandLine System.getenv('HELIX_BUILD_PYTHON') ?: 'python3.10',
+            'tools/stage_android_lyric_model.py', lyricAssets.get().asFile
+    }
+    tasks.named('preBuild').configure { dependsOn 'stageLyricModel' }
+}

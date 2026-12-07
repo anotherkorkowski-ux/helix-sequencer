@@ -206,6 +206,9 @@ def export_lms_from_xsq(
     ET.SubElement(timing_grids, "timingGrid", {
         "saveID": "0", "name": "Helix 50 ms", "type": "fixed", "spacing": "5"
     })
+    from core.subtitle_export import add_lor_grid, read_track, write_srt
+    subtitles = read_track(xsq_root)
+    add_lor_grid(timing_grids, subtitles, duration_cs)
     for track in source_root.findall("./tracks/track"):
         track.set("totalCentiseconds", str(duration_cs))
         track.set("timingGrid", "0")
@@ -213,6 +216,8 @@ def export_lms_from_xsq(
     source_root.set("musicTitle", xsq_root.findtext("./head/song") or destination.stem)
     destination.parent.mkdir(parents=True, exist_ok=True)
     ET.ElementTree(source_root).write(destination, encoding="utf-8", xml_declaration=True)
+    if subtitles:
+        write_srt(destination.with_suffix(".lyrics.srt"), subtitles)
     output_events = sum(
         len(c.findall("effect")) for c in source_root.findall("./channels/channel")
     )

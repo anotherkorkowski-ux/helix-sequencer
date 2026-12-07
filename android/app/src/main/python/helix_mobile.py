@@ -110,6 +110,16 @@ def build_args(request, job, engine):
     if mode == 'xlights' and not request.get('ac_compatible', False) and request.get('effects_orchestrator') is True:
         args.remove('--no-effects-orchestrator')
         args.append('--no-orchestrator-template-promotion')
+    if not request.get('subtitles', True):
+        args.append('--no-subtitles')
+    shared_faces = request.get('_shared_lyric_faces', False)
+    if shared_faces:
+        args.append('--shared-lyric-faces')
+    if shared_faces or request.get('subtitles', True):
+        if (job/'input/lyrics.srt').is_file():
+            args.extend(['--subtitles-file', str(job/'input/lyrics.srt')])
+        elif (job/'local-lyrics.json').is_file():
+            args.extend(['--local-lyrics-file', str(job/'local-lyrics.json')])
     args.append('--polish' if request.get('polish', True) else '--no-polish')
     if request.get('quick_clip', False):
         args.append('--helix-quick-clip')
@@ -176,6 +186,9 @@ def write_report(job, manifest):
     lines = ['Helix Android run', 'Mode: ' + manifest['mode']]
     for name, state in manifest['stages'].items():
         lines.append(name + ': ' + state['status'] + (' — ' + state['error'] if state.get('error') else ''))
+    lyric = manifest.get('local_lyrics', {})
+    if lyric:
+        lines.append(f"Lyrics: {lyric['status']}; {lyric.get('words', 0)} locally accepted words; singer identity unverified")
     lines += ['Sequences: ' + ', '.join(manifest.get('sequences', [])),
               'LMS: ' + ', '.join(manifest.get('lms', []))]
     (output/'Android-run-report.txt').write_text('\n'.join(lines) + '\n')
@@ -206,7 +219,9 @@ PREVIEW_FRAME_CHUNK = 30
 
 def render_preview(xsq, layout, wav, seconds, callback):
     from tools import preview_renderer as p
+    from helix_mouth_preview import collect, draw_shapes
     seq = preview_sequence(p.parse_sequence(xsq), seconds)
+    mouth_tracks = collect(seq)
     geom = p.parse_models(layout)
     # Crop before allocating matrices. Match the desktop effect-preview colors
     # while retaining only the current window on a phone.
@@ -245,6 +260,7 @@ def render_preview(xsq, layout, wav, seconds, callback):
                         "sweep": p.active_label(sweep_track, t_ms),
                         "drop": p.active_label(drop_track, t_ms),
                     })
+                image = draw_shapes(image, mouth_tracks, t_ms)
                 if brand_frame is not None:
                     image = brand_frame(image)
                 buffer = io.BytesIO()
@@ -308,16 +324,18 @@ def run(engine_path, job_path, request_json, callback):
     helix_numba.install()
     stream = LogStream(callback)
     old_cwd = Path.cwd()
+    (job / "local-lyrics.json").unlink(missing_ok=True)
     stages = {'sequencing': {'status': 'running'}, 'packaging': {'status': 'pending'},
               'preview': {'status': 'pending' if request.get('preview', True) else 'skipped'}}
     manifest = {'schema': 'helix.android.run.v2', 'processing': 'on-device',
         'mode': request.get('mode', 'xlights'), 'stages': stages,
         'band_enabled': bool(request.get('band_enabled', True)),
+        'subtitles': bool(request.get('subtitles', True)),
         'sequences': [], 'lms': [], 'previews': [],
         'limitations': [
             ('Imported desktop vocal bundle; this phone did not run Demucs or RoFormer; singer identity unverified'
              if vocal_import['status'] == 'imported_desktop_bundle'
-             else 'No neural stem separation/Whisper'),
+             else 'No neural stem separation; mixed-audio lyrics do not identify a singer'),
             'Simulated preview, not native xLights playback',
             'Serial joblib and Python Numba kernels; large songs may run slowly'],
         'input_hashes': {x.name: file_hash(x) for x in (job/'input').iterdir() if x.is_file()}}
@@ -356,7 +374,30 @@ def run(engine_path, job_path, request_json, callback):
             if vocal_import['status'] == 'imported_desktop_bundle':
                 callback.log('Using the imported desktop vocal bundle. This phone did not run Demucs or RoFormer. Singer identity is unverified.')
             else:
-                callback.log('Serial analysis avoids Android sem_open. HPSS remains active; neural stems and Whisper require desktop.')
+                callback.log('Serial analysis keeps HPSS local; no neural stems are claimed.')
+            imported_srt = (job/'input/lyrics.srt').is_file()
+            native_lyrics = request.get('local_lyric_model', False)
+            layout = job/'input/xlights_rgbeffects.xml'
+            wants_faces = (request.get('singing_faces', True) and layout.is_file()
+                           and manifest['mode'] == 'xlights' and not request.get('ac_compatible', False)
+                           and vocal_import['status'] != 'imported_desktop_bundle')
+            if wants_faces:
+                from core.singing_face_discovery import detect_singing_faces
+                wants_faces = bool(detect_singing_faces(layout, include_external=False))
+            request['_shared_lyric_faces'] = wants_faces and (native_lyrics or imported_srt)
+            manifest['local_lyrics'] = {'status': 'off', 'identity_verified': False}
+            if wants_faces or request.get('subtitles', True):
+                if imported_srt:
+                    manifest['local_lyrics']['status'] = 'imported_srt'
+                elif native_lyrics:
+                    from helix_local_lyrics import transcribe
+                    notify(callback, 'stage', 'sequencing', 'Listening for lyrics on this phone…')
+                    manifest['local_lyrics'] = transcribe(job, callback, request.get('quick_clip', False), file_hash)
+                    status = manifest['local_lyrics']['status']
+                    callback.log(f'Offline lyric recognition: {status}; singer identity unverified.')
+                else:
+                    manifest['local_lyrics']['status'] = 'model_not_packaged'
+                    callback.log('This Android build has no lyric model; use a timed SRT to supply words.')
             notify(callback, 'stage', 'sequencing', 'Analyzing music and generating sequence…')
             args = build_args(request, job, engine)
             sequence_builder.run_profile('master', args)

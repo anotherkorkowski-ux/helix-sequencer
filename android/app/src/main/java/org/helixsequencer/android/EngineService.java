@@ -51,10 +51,12 @@ public class EngineService extends Service {
         try{
             JSONObject request=new JSONObject(raw);File engine=unpack();File input=new File(job,"input");input.mkdirs();
             JSONObject uris=request.getJSONObject("inputs");
-            String[][] destinations={{"audio","original-audio"},{"layout","xlights_rgbeffects.xml"},{"template","template.xsq"},{"lor","source.lms"},{"networks","xlights_networks.xml"},{"routing","routing.json"}};
+            String[][] destinations={{"audio","original-audio"},{"layout","xlights_rgbeffects.xml"},{"template","template.xsq"},{"lor","source.lms"},{"networks","xlights_networks.xml"},{"routing","routing.json"},{"subtitles","lyrics.srt"}};
             boolean lor="lor".equals(request.optString("mode"));
             for(String[] pair:destinations){
-                if(!uris.has(pair[0])||lor&& !pair[0].equals("audio")&&!pair[0].equals("lor")||!lor&&pair[0].equals("lor"))continue;
+                if(pair[0].equals("subtitles")&&!request.optBoolean("subtitles",true)
+                    &&(lor||!request.optBoolean("singing_faces",true)))continue;
+                if(!uris.has(pair[0])||lor&& !pair[0].equals("audio")&&!pair[0].equals("lor")&&!pair[0].equals("subtitles")||!lor&&pair[0].equals("lor"))continue;
                 try(InputStream in=getContentResolver().openInputStream(Uri.parse(uris.getString(pair[0])));OutputStream out=new FileOutputStream(new File(input,pair[1]))){
                     if(in==null)throw new IOException("Cannot read "+pair[0]);copy(in,out);
                 }
@@ -67,7 +69,8 @@ public class EngineService extends Service {
                 }
             }
             if(!Python.isStarted())Python.start(new AndroidPlatform(this));
-            PyObject result=Python.getInstance().getModule("helix_mobile").callAttr("run",engine.getAbsolutePath(),job.getAbsolutePath(),raw,this);
+            request.put("local_lyric_model",LocalLyrics.included(this));
+            PyObject result=Python.getInstance().getModule("helix_mobile").callAttr("run",engine.getAbsolutePath(),job.getAbsolutePath(),request.toString(),this);
             JSONObject output=new JSONObject(result.toString());
             String message="Sequence complete";
             JSONObject stages=output.optJSONObject("stages");
@@ -78,6 +81,10 @@ public class EngineService extends Service {
             state("complete",message,output);
         }catch(Throwable e){log(android.util.Log.getStackTraceString(e));state("failed","Build failed: "+e.getMessage(),null);}
         finally{abortPreview();stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();}
+    }
+    public int recognizeLyrics(String pcm,String tokens){
+        try{return LocalLyrics.recognize(this,pcm,tokens);}
+        catch(Exception|LinkageError e){log("Local lyric engine unavailable: "+e.getClass().getSimpleName());return -2;}
     }
     static void copy(InputStream in,OutputStream out)throws IOException{
         byte[] buffer=new byte[65536];int n;while((n=in.read(buffer))!=-1)out.write(buffer,0,n);
