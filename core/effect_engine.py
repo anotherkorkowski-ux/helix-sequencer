@@ -10960,7 +10960,25 @@ def run_variant(
         }
 
     from core.native_face_instructions import exclusive_face_targets
-    phoneme_owned_targets = exclusive_face_targets(parsed_layout)
+    from core.singing_face_discovery import detect_singing_faces
+    lead_routing = snowman_band_payload.get("face_routing", {}) or {}
+    if lead_routing.get("lead_warning"):
+        log(f"[WARN] {lead_routing['lead_warning']} Mapped lead candidates: "
+            + ", ".join(lead_routing.get("mapped_lead_candidates", [])))
+    planned_face_models = {
+        str(cue.get("target_model", ""))
+        for cue in ((snowman_band_payload.get("xlights_translation", {}) or {}).get("sequence_effect_instructions") or [])
+        if cue.get("target_model")
+    }
+    native_faces = []
+    if active_layout_file and planned_face_models:
+        try:
+            native_faces = detect_singing_faces(active_layout_file, include_external=False)
+        except (OSError, ET.ParseError) as exc:
+            log(f"[WARN] Native face discovery skipped: {exc!r}")
+    phoneme_owned_targets = exclusive_face_targets(
+        parsed_layout, authored_models={face.model for face in native_faces} & planned_face_models
+    )
 
     def reject_effect(
         nm: str,
@@ -10983,6 +11001,8 @@ def run_variant(
             }
         )
 
+    native_face_palette_placements = 0
+
     def attempt_place_effect(
         *,
         nm: str,
@@ -10996,7 +11016,7 @@ def run_variant(
         minimum_duration_ms: int | None = None,
         native_phoneme: bool = False,
     ) -> bool:
-        nonlocal total
+        nonlocal total, native_face_palette_placements
         if nm in phoneme_owned_targets and not native_phoneme:
             reject_effect(nm, start_ms, end_ms, effect_name, layer_key,
                           "native mouth channels are owned exclusively by validated phoneme cues")
@@ -11040,6 +11060,8 @@ def run_variant(
             for entry in overlapping_entries:
                 timeline.remove_entry(layer_key, entry)
                 total = max(0, total - 1)
+                if entry.effect_name == "Faces" and entry.minimum_duration_ms == 1:
+                    native_face_palette_placements -= 1
 
         family = prop_family(nm, model_category_map.get(nm))
         blocked, reason = violates_prop_rules(
@@ -11083,6 +11105,8 @@ def run_variant(
                 else:
                     used_root_models.add(model.name)
         total += 1
+        if native_phoneme:
+            native_face_palette_placements += 1
         return True
 
     layout_has_piano = balance.layout_has_role(names, "piano")
@@ -11203,19 +11227,21 @@ def run_variant(
                 duration_cap_ms = 420
             if duration_cap_ms > 0 and (en_i - st_i) > duration_cap_ms:
                 en_i = st_i + duration_cap_ms
+        # A mouth cue must not rotate unrelated lighting colors.
+        lighting_palette_index = total - native_face_palette_placements
         palette_choice = pick_palette_for_effect(
             mode=tuning.palette_mode,
             template_palette=template_to_use.palette,
             template_pool=template_palette_pool,
             history_pool=workspace_history.palette_pool,
             rng=rng,
-            effect_index=total,
+            effect_index=lighting_palette_index,
         )
         palette_choice = palette_for_output(
             palette_choice,
             color_palette_table(xsq.root),
             section=part_for_time(parts, st_i),
-            effect_index=total,
+            effect_index=lighting_palette_index,
             effect_name=runtime_effect,
             root=xsq.root,
         )
@@ -12178,11 +12204,13 @@ def run_variant(
         ((snowman_band_payload.get("xlights_translation", {}) or {}).get("sequence_effect_instructions", []) or [])
     )
     if snowman_sequence_instructions:
-        from core.native_face_instructions import face_template
-        from core.singing_face_discovery import detect_singing_faces
-        native_faces = detect_singing_faces(active_layout_file) if active_layout_file else []
+        from core.native_face_instructions import face_template, production_face_rejection
+        distinct_vocal_inputs = {"lead_vocals", "harmony_vocals"} <= set(
+            getattr(stem_analysis, "stems", {}) or {}
+        )
         placed_snowman_faces = 0
         unmapped_snowman_faces = 0
+        unqualified_harmony_faces = 0
         for instruction in snowman_sequence_instructions:
             target = str(instruction.get("target_model", "") or "")
             if target not in placeable_models:
@@ -12190,8 +12218,18 @@ def run_variant(
             st = max(0, int(instruction.get("start_ms", 0) or 0))
             en = int(instruction.get("end_ms", st) or st)
             label = str(instruction.get("label", "snowman_face_timing") or "snowman_face_timing")
-            template = face_template(instruction, native_faces, xsq.on_tpl.palette)
-            if template is None or tuning.ac_lights_only or hardkor_mode:
+            reason = production_face_rejection(
+                instruction, phoneme_owned_targets, distinct_vocal_inputs=distinct_vocal_inputs
+            )
+            if reason:
+                unqualified_harmony_faces += 1
+                reject_effect(target, st, en, "Faces", "accent", reason)
+                continue
+            native_model = parsed_layout.model_for(target) if parsed_layout is not None else None
+            ac_face = native_model is not None and native_model.is_single_color()
+            palette = "C_BUTTON_Palette1=#FFFFFF,C_CHECKBOX_Palette1=1" if tuning.ac_lights_only else xsq.on_tpl.palette
+            template = face_template(instruction, native_faces, palette, channel_only=tuning.ac_lights_only)
+            if template is None or (tuning.ac_lights_only and not ac_face) or hardkor_mode:
                 unmapped_snowman_faces += 1
                 reject_effect(target, st, en, "Faces", "accent", "native mouth definition unavailable or output mode incompatible")
                 continue
@@ -12211,6 +12249,8 @@ def run_variant(
             log(f"Snowman sequence face effects placed: {placed_snowman_faces}")
         if unmapped_snowman_faces:
             log(f"Snowman face cues unresolved: {unmapped_snowman_faces}; no substitute body effects emitted")
+        if unqualified_harmony_faces:
+            log(f"Exclusive backing face cues held without distinct vocal sources: {unqualified_harmony_faces}")
 
     spatial_track: list[tuple[str, int, int]] = []
     if not hardkor_mode and not structured_mode:
